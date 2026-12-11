@@ -699,7 +699,7 @@ test('显式关掉公用中转保底：停上一代、清掉残留的线路状�
   assert.deepEqual(facade.status(), dormantStatus());
 });
 
-test('装配层按 relay.json 的 publicRelayFallback 决定装不装公用中转', () => {
+test('装配层仅在非工作台离线模式且 publicRelayFallback 未关闭时启用公用中转', () => {
   const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'lib', 'impl.js'), 'utf8');
-  assert.match(source, /mountPublicRelay\(\{ enabled: settings\.get\(\)\.publicRelayFallback !== false,/);
+  assert.match(source, /mountPublicRelay\(\{ enabled: !offlineTransport\(\) && settings\.get\(\)\.publicRelayFallback !== false,/);
 });

@@ -137,3 +137,19 @@ test('副本超过一天不再当真', async () => {
   assert.equal(deviceCommands.read(now + deviceCommands.TTL_MS + 1), null);
   assert.equal(deviceCommands.snapshot(), null);
 });
+
+test('工作台不下发设备缓存的 DSH 命令，也不激活 DSH 会话', async () => {
+  const host = await serve(() => DESCRIPTORS);
+  const previous = process.env.CWB_AI_HUB;
+  try {
+    process.env.CWB_AI_HUB = '1';
+    deviceCommands.remember(DESCRIPTORS);
+    assert.deepEqual((await host.get('')).body, { ok: true, items: [], device: true });
+    assert.deepEqual((await host.get('?sessionId=s1')).body, { ok: true, items: [] });
+    assert.equal(host.calls.length, 0);
+  } finally {
+    if (previous === undefined) delete process.env.CWB_AI_HUB;
+    else process.env.CWB_AI_HUB = previous;
+    await host.close();
+  }
+});

@@ -110,3 +110,20 @@ test('桌面读过：所有设备一起清，重复上报不算前进', () => {
   assert.equal(reminderFor(ctx, 'legacy', 's1').completed, false);
   assert.equal(recordSessionRead(ctx, 's1', AT + 1_000), false, '已经读过的再报不该算前进');
 });
+
+test('工作台收到已读回执，其他手机保留自己的未读状态', async () => {
+  const reads = [];
+  const ctx = { apiProxy: { sessions: { read: async ({ payload }) => reads.push(payload) } } };
+  completedTurn(ctx, 'cwb-1', 1, AT);
+  const previous = process.env.CWB_AI_HUB;
+  try {
+    process.env.CWB_AI_HUB = '1';
+    await handleSessionRead(ctx, makeReq({ sessionId: 'cwb-1' }, 'phone-a'), makeRes());
+    assert.deepEqual(reads, [{ sessionId: 'cwb-1' }]);
+    assert.equal(reminderFor(ctx, 'phone-a', 'cwb-1').completed, false);
+    assert.equal(reminderFor(ctx, 'phone-b', 'cwb-1').completed, true);
+  } finally {
+    if (previous === undefined) delete process.env.CWB_AI_HUB;
+    else process.env.CWB_AI_HUB = previous;
+  }
+});
