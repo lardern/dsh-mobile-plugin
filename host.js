@@ -12,11 +12,10 @@
  * `cordis.patch.yml`, and finally this package's `cordis.patch.yml`.
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { provideCmdline } from '@deepseek-ai/dsh-cmdline'
 import { installProcessGuard } from './lib/host-guard.cjs'
 import {
   AUTO_RESUME_ROW,
@@ -30,8 +29,21 @@ import {
 import { setCapabilityReport } from './lib/host-capabilities.cjs'
 import { dropBareNameSelfMounts } from './lib/host-patches.cjs'
 import { mobilePresetPatches } from './lib/host-preset-patches.cjs'
-import {
-  auditStartupEntries as assertEntriesActivated,
+// Resolve the host packages directly when installed, otherwise through the
+// official DSH package's dependency closure (pnpm does not hoist transitives).
+const localRequire = createRequire(import.meta.url)
+let dshPackage = process.env.CWB_DSH_PACKAGE || ''
+if (!dshPackage && process.env.CWB_WORKBENCH_ROOT) {
+  dshPackage = join(process.env.CWB_WORKBENCH_ROOT, 'ai_hub', 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
+}
+if (dshPackage && !existsSync(dshPackage)) dshPackage = ''
+if (!dshPackage) {
+  try { dshPackage = localRequire.resolve('@deepseek-ai/dsh/package.json') } catch { /* direct host dependencies */ }
+}
+const dshRequire = dshPackage ? createRequire(realpathSync(dshPackage)) : localRequire
+const { provideCmdline } = await import(dshRequire.resolve('@deepseek-ai/dsh-cmdline'))
+const {
+  auditStartupEntries: assertEntriesActivated,
   boot,
   evaluatePluginCompatibility,
   getDshRuntimeVersion,
@@ -42,8 +54,7 @@ import {
   loadProfile,
   readProfileCompatibility,
   resolveProfileDir,
-} from '@deepseek-ai/dsh-app-boot'
-
+} = await import(dshRequire.resolve('@deepseek-ai/dsh-app-boot'))
 /**
  * 新建 profile 时的初始组合层。
  *
@@ -58,7 +69,9 @@ const PROFILE_NAME = process.env.DSH_MOBILE_PROFILE || 'mobile'
 const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url))
 // The bundle layer fallback resolves plugins out of the installing package's
 // dependency closure, so the anchor must be this package's own manifest.
-const INSTALL_ANCHOR = join(PACKAGE_DIR, 'package.json')
+let installAnchor = join(PACKAGE_DIR, 'package.json')
+if (dshPackage) installAnchor = dshPackage
+const INSTALL_ANCHOR = installAnchor
 
 // The process-level error boundary goes up **before** anything else can throw or
 // reject: Node >= 15 turns an unhandled rejection into a throw, so a single
@@ -122,7 +135,7 @@ try {
    */
   let runtimeRequire = null
   try {
-    runtimeRequire = createRequire(new URL(import.meta.resolve('@deepseek-ai/dsh-app-boot')))
+    runtimeRequire = createRequire(dshRequire.resolve('@deepseek-ai/dsh-app-boot'))
   } catch (error) {
     // 定位不到不是致命：下面每一行都会退回本包自带的那份，最差回归旧行为。
     process.stderr.write(`${BIN_NAME}: 定位不到运行时那棵依赖树（${error?.message || error}），这一轮只按本包自带的解析\n`)
