@@ -12,7 +12,6 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
 import { Shell } from './Shell.tsx'
-import { NoticeDialog } from './components/NoticeDialog.tsx'
 import { errorText } from './lib/api.ts'
 import { reportPanelState } from './lib/panel-load.ts'
 import { prepareEmbeddedRendering } from './lib/embedded-rendering.ts'
@@ -27,7 +26,6 @@ function Page() {
   return (
     <>
       <Shell />
-      <NoticeDialog />
       <Toaster position="top-right" />
     </>
   )

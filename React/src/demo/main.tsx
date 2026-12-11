@@ -14,7 +14,6 @@ import '../index.css'
 import { Console } from '../Console.tsx'
 import { Onboarding } from '../Onboarding.tsx'
 import { Shell } from '../Shell.tsx'
-import { NoticeDialog } from '../components/NoticeDialog.tsx'
 import { usePanelLanguage } from '../lib/i18n/use-language.ts'
 import { watchShellTheme } from '../lib/shell-theme.ts'
 import { installDemoHost } from './host.ts'
@@ -77,7 +76,6 @@ function Demo() {
   return (
     <>
       <Scene />
-      <NoticeDialog />
       <Toaster position="top-right" />
     </>
   )

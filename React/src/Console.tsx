@@ -53,7 +53,6 @@ import { FloatingActions } from './components/FloatingActions.tsx'
 import { InboxCard } from './components/InboxCard.tsx'
 import type { Issue } from './components/IssueMark.tsx'
 import { PairingCard } from './components/PairingCard.tsx'
-import { ModelGoTopBarEntry } from './components/PartnerRail.tsx'
 import { P2PDialog } from './components/P2PDialog.tsx'
 import { PortDialog } from './components/PortDialog.tsx'
 import { PortConflictDialog, portConflictReason } from './components/PortConflictDialog.tsx'
@@ -433,9 +432,6 @@ export function Console() {
           </span>
         ) : null}
         <div className="ml-auto flex flex-wrap items-center gap-1">
-          {/* 顶栏中间那块一直空着，2026-12-09 用户要求专门拿来放 ModelGo 的入口：
-              排在右侧这组最前面，宽屏正好落在空区里；窄屏跟着这组一起换行，不会挤成一团。 */}
-          <ModelGoTopBarEntry />
           {/* 2026-11-17：原先这里有「报错调试」与「重新连接」两颗——调试页整体删掉；
               2026-11-20 用户要求：公告按钮与它的弹窗一并删掉。 */}
           {/* 2026-11-17 用户要求：语言与日夜排在顶栏最右，成整齐一排。语言是「这一页怎么显示」；
