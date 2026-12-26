@@ -39,6 +39,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
 const routing = require('../lib/http/routing.js');
+const { sendHtml, htmlEtag } = require('../lib/shared/http-util.js');
 
 const CONTROL_PLANE = path.join(__dirname, '..', 'lib', 'routes', 'control-plane.js');
 const { pairingPayload } = require(path.join(__dirname, '..', 'lib', 'relay', 'pairing-payload.cjs'));
@@ -425,6 +426,7 @@ function controlRoutes({ state = {}, settingsCalls = [], notifyCalls = [], crede
     localOnly,
     trustedLocalUi,
     sendJson: (res, status, payload) => { res.status = status; res.body = payload; },
+    sendHtml, htmlEtag,
     readJson: async (req) => req.body || {},
     settings,
     state,
@@ -771,6 +773,38 @@ function networkRequest(url, remoteAddress, host, { method = 'GET', headers = {}
     headers: { host, origin: `http://${host}`, 'sec-fetch-site': 'same-origin',
       ...(write ? { 'content-type': 'application/json' } : {}), ...headers } };
 }
+test('工作台嵌入只放行本机配置端口，200 和 304 的策略一致', async (t) => {
+  const { CWB_AI_HUB, CWB_PORT } = process.env;
+  t.after(() => {
+    for (const [key, value] of Object.entries({ CWB_AI_HUB, CWB_PORT })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  const panel = controlRoutes().get('/api/relay/panel');
+  async function request(host = '127.0.0.1:3080', etag = '') {
+    const req = networkRequest('/api/relay/panel', '127.0.0.1', host, { headers: { 'if-none-match': etag } });
+    const res = { headers: {}, setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
+      writeHead(status, headers) { this.status = status; Object.assign(this.headers, headers); }, end() {} };
+    await panel(req, res);
+    assert.equal(res.status, etag ? 304 : 200);
+    assert.equal(res.headers['x-frame-options'], 'SAMEORIGIN');
+    return res.headers;
+  }
+  process.env.CWB_AI_HUB = '1';
+  process.env.CWB_PORT = '47822';
+  const policy = "frame-ancestors 'self' http://127.0.0.1:47822";
+  const fresh = await request();
+  assert.equal(fresh['content-security-policy'], policy);
+  assert.equal((await request(undefined, fresh.etag))['content-security-policy'], policy);
+  assert.equal((await request('192.168.1.2:3080'))['content-security-policy'], undefined);
+  process.env.CWB_PORT = '47822 *';
+  assert.equal((await request())['content-security-policy'], undefined);
+  process.env.CWB_PORT = '47822';
+  process.env.CWB_AI_HUB = '0';
+  assert.equal((await request())['content-security-policy'], undefined);
+});
+
 function networkResponse() {
   return { status: 0, body: null,
     writeHead(status) { this.status = status; },
