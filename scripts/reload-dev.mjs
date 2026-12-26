@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// 2026-12-26：运行时 pnpm 位置随新版 DSH 迁到 Resources/runtime，重载脚本按 DSH_INSTALL_DIR 兜底找。
 // 端口发现必须认完整控制面：半壳只答 status，选错会把重载的 404 误判成「要重启 DSH」。
 // 开发安装包携带本机已编译的桌面隧道助手，重载与重启使用同一份产物。
 /**
@@ -30,6 +31,7 @@ import { fileURLToPath } from 'node:url'
 import { describeDrift, verifyReload } from './lib/reload-verdict.mjs'
 import { checkTailcatDrift } from './lib/native-drift.mjs'
 import { shellFiles } from '../lib/shell/loaded-files.js'
+import { resolveRuntimePnpm } from './lib/runtime-pnpm.mjs'
 
 const PLUGIN_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const PLUGIN_PKG = 'dsh-mobile-plugin'
@@ -99,7 +101,7 @@ function installedDir() {
 
 /** 运行时自带的 pnpm：profile 的依赖布局就是它装出来的，别换成系统里那个。 */
 function runtimePnpm() {
-  return path.join(dshHome(), 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.cjs')
+  return resolveRuntimePnpm(dshHome())
 }
 
 /** 读某个目录里那份 package.json 的版本号，读不到回 null。 */
@@ -656,6 +658,24 @@ async function main() {
 
   say(`✔ 已就地重新装载：${data.version}（来源 ${data.source ?? '?'}），盘上与仓库都是这一版${PARTIAL ? '' : '，profile 声明的也正是它'}`)
   if (run.changed.length) say(`  这次生效的改动：${run.changed.length} 个文件`)
+  // 内嵌控制台那一窗收起不销毁：光重载实现不会刷新已经开着的 iframe。
+  // 验证宿主此刻吐的面板产物与盘上逐字节一致，再由客户端按 panelRevision 自动重开内嵌窗。
+  if (!PARTIAL) {
+    try {
+      const panel = await fetch(`http://127.0.0.1:${port}/api/relay/panel/console`, { signal: AbortSignal.timeout(5000) })
+      if (panel.ok) {
+        const served = await panel.text()
+        const disk = fs.readFileSync(path.join(PLUGIN_ROOT, 'lib', 'panel', 'index.html'), 'utf8')
+        if (served !== disk) {
+          warn('✖ 宿主吐出的面板产物仍与盘上不一致：控制台那一窗可能还在跑旧页面。')
+        } else {
+          say(`✔ 宿主面板产物已与盘上一致（revision ${data.panelRevision ?? '?'}），内嵌控制台会按状态自动重载。`)
+        }
+      }
+    } catch (error) {
+      warn(`（面板产物核对没做成：${error?.message || error}）`)
+    }
+  }
 
   if (PARTIAL) {
     warn('\n⚠ `--only` 只把这几个文件推过去了，**没有落进 profile 的安装声明**。')

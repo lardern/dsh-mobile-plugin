@@ -223,3 +223,42 @@ test('--only 只收包白名单里的路径：构建源码 / 测试 / 包外的�
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('运行时 pnpm 共用一份定位逻辑，随新版 DSH 迁移仍找得到', async () => {
+  const helper = path.join(PLUGIN_ROOT, 'scripts', 'lib', 'runtime-pnpm.mjs');
+  const { resolveRuntimePnpm } = await import(helper);
+  assert.match(source, /from '\.\/lib\/runtime-pnpm\.mjs'/);
+  // 独立插件仓库没有同级的 dsh-devmap；完整工作区仍检查其三个入口。
+  if (fs.existsSync(path.join(PLUGIN_ROOT, '..', 'dsh-devmap'))) for (const rel of [
+    '../dsh-devmap/scripts/reload-dev.mjs',
+    '../dsh-devmap/scripts/sync-dev.mjs',
+    '../dsh-devmap/scripts/restore-dev.mjs',
+  ]) {
+    const text = fs.readFileSync(path.join(PLUGIN_ROOT, rel), 'utf8');
+    assert.match(text, /scripts\/lib\/runtime-pnpm\.mjs/, `${rel} 应共用运行时 pnpm 定位`);
+  }
+  const original = process.env.DSH_INSTALL_DIR;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-reload-pnpm-'));
+  try {
+    const legacy = path.join(home, 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.cjs');
+    const installDir = path.join(home, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh');
+    const relocated = path.join(home, 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.cjs');
+    process.env.DSH_INSTALL_DIR = installDir;
+
+    fs.mkdirSync(path.dirname(relocated), { recursive: true });
+    fs.writeFileSync(relocated, '');
+    assert.equal(resolveRuntimePnpm(home), relocated, '优先用宿主真正加载的 Resources/runtime');
+    fs.mkdirSync(path.dirname(legacy), { recursive: true });
+    fs.writeFileSync(legacy, '');
+    assert.equal(resolveRuntimePnpm(home), relocated, '老布局也在时仍以宿主用的新布局为准');
+    fs.rmSync(relocated);
+    assert.equal(resolveRuntimePnpm(home), legacy, '新版不在时退回老布局');
+    fs.writeFileSync(relocated, '');
+
+    assert.equal(resolveRuntimePnpm(home, ''), legacy, '变异：拿不到 DSH_INSTALL_DIR 就退回老布局');
+  } finally {
+    if (original === undefined) delete process.env.DSH_INSTALL_DIR;
+    else process.env.DSH_INSTALL_DIR = original;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
