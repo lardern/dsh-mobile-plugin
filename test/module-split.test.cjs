@@ -226,7 +226,7 @@ test('任何 mobile 模块解构的东西，被依赖方都必须真的导出', 
     'buildMessagesSnapshot', 'buildStatsSnapshot', 'buildSingleSessionMirror',
     'buildMirrorWarmSnapshots', 'buildModelsSnapshot', 'promptOnce',
     'promptErrorObject', 'MODEL_UNAVAILABLE_ERROR', 'sendIdempotencyStateOf',
-    'completionStateOf', 'sessionModelsStateOf', 'invalidateSessionModels',
+    'sessionModelsStateOf', 'invalidateSessionModels',
     'invalidateSessionList', 'listTitle', 'deriveMessages',
     'resolveEventAttachments', 'unwrap', 'handleSessions', 'handleSession',
     'handleMessages', 'handleSend', 'handleCommands', 'handleSessionRead',
@@ -295,16 +295,19 @@ test('按 ctx 隔离的可变状态只在 session-cache.js 与 rpc.js 里', () =
   // 在跑时，串了就是「A 上的工作流卡长在 B 的对话里」。
   // 2026-11-26：加进第二十一张表 —— 学习画像的变化检测节流（`device-profile.js`）。它挂在
   // 会话 / 工作区清单帧上，同样每台宿主各算各的，串了就是「A 宿主算过，B 宿主这一轮跳过」。
-  // 2026-12-10：加进第二十二张表 —— 按设备分桶的会话清单快照（`session-list-snapshot.js`）。
-  // 它保存上一次全量重建的宿主摘要与可直接下发的 body，必须按 ctx 隔离；跨宿主串了就是
-  // 「A 电脑的侧栏数据被 B 的摘要帧改掉」。
-  assert.equal(owners.get('session-cache.js'), 22, '会话侧的二十二张表（含已删除会话 ID、上一轮事实、代发轮次、直播过程副本、写入者与清单接收器、隔离树回收节流、交付声明补格、直播工作流、学习画像刷新节流、会话清单快照）：状态均按 ctx 隔离');
+  // 2026-12-15：按设备的清单快照与响应缓存合并成一份全局清单投影（一张表）。
+  // 2026-12-16：加进第二十三张表 —— 交付声明补格的路径索引（presentedFileStatsPaths）。
+  // /session/file 真取过某条路径后按它精确失效同路径的补格账，让覆盖后重新量 size/mtime；
+  // 它是宿主进程状态，按 ctx 隔离的理由与补格账本身一样。
+  // 2026-12-24：加进第二十四张表 —— 工作区环境串行写队列（environmentUpdateQueues）。
+  // 0.4 加入目录是整份资源覆盖，同一工作区的并发写必须串行；两台宿主串了会互相抢锁。
+  assert.equal(owners.get('session-cache.js'), 24, '会话侧的二十四张表（含设备已读水位、最近成功收尾、事实采集暂存、已删除会话 ID、上一轮事实、代发轮次、直播过程副本、写入者与清单接收器、隔离树回收节流、交付声明补格及其路径索引、直播工作流、学习画像刷新节流、全局清单投影、工作区环境串行写队列）：状态均按 ctx 隔离');
   // session-cache.js 是叶子：它不许反过来依赖任何会话模块。
   assert.doesNotMatch(read(path.join(MOB, 'session-cache.js')), /require\(/);
-  // 对外路径不变：这五个访问器仍从 sessions.js 转出。
+  // 对外路径不变：这几个访问器仍从 sessions.js 转出。
   const sessions = read(path.join(MOB, 'sessions.js'));
   assert.match(sessions, /require\('\.\/session-cache\.js'\)/);
-  for (const name of ['invalidateSessionList', 'invalidateSessionModels', 'completionStateOf', 'sessionModelsStateOf', 'sendIdempotencyStateOf']) {
+  for (const name of ['invalidateSessionList', 'invalidateSessionModels', 'sessionModelsStateOf', 'sendIdempotencyStateOf']) {
     assert.match(sessions, new RegExp(`^  ${name},$`, 'm'), `sessions.js 的导出面应当继续转出 ${name}`);
   }
 });
@@ -383,12 +386,15 @@ test('sessions.js 只剩会话列表，每个子模块各守一个领域', () =>
 
   const HOME = {
     'attachments.js': ['resolveEventAttachments'],
-    'completion.js': ['observeCompletionEvent', 'updateCompletionStates', 'confirmCompletionFromHistory'],
+    'completion.js': ['observeCompletionEvent', 'recordTurnFromHistory', 'reminderOf', 'applyReminderFields'],
     'session-last-turn.js': ['settleOutcome', 'recordLastTurn', 'lastTurnOf'],
     'recent-failures.js': ['mergeFailedTurn', 'pendingFailedTurns'],
     'session-models.js': ['buildModelsSnapshot', 'handleModels', 'handleSelectModel', 'safeModelsValue'],
     'session-search.js': ['sanitizeSearchQuery', 'handleSessionSearch'],
-    'session-send.js': ['promptOnce', 'handleSend', 'handleCommands', 'handleFork', 'handleSessionAttachment'],
+    'session-send.js': ['promptOnce', 'handleSend', 'handleFork', 'handleSessionAttachment'],
+    // 2026-12-11：命令目录连同「空闲会话按需恢复再问一次」单列成一个模块（session-send 只转出），
+    // 那条按需恢复的逻辑放回 session-send 会把 280 行的上限顶爆。
+    'command-catalog.js': ['handleCommands', 'listEffectiveCommands'],
     'session-snapshot.js': ['eventSeqOf', 'buildMessagesSnapshot', 'handleMessages'],
     'session-head.js': ['sessionMessageHead', 'handleSessionHead'],
     'session-stats.js': ['buildStatsSnapshot', 'statsProjections'],
@@ -401,6 +407,7 @@ test('sessions.js 只剩会话列表，每个子模块各守一个领域', () =>
     'attachments.js': 130, 'completion.js': 130, 'session-last-turn.js': 100, 'session-models.js': 220,
     'recent-failures.js': 60,
     'session-search.js': 70, 'session-send.js': 280, 'session-snapshot.js': 160,
+    'command-catalog.js': 150,
     'session-head.js': 70,
     'session-stats.js': 60,
     'session-mirror.js': 150, 'session-goal.js': 60, 'session-presets.js': 60,
@@ -429,7 +436,7 @@ test('sessions.js 只剩会话列表，每个子模块各守一个领域', () =>
     'callSessions', 'buildSessionsResponse', 'SESSIONS_PREVIEW_LIMIT', 'buildMessagesSnapshot',
     'buildStatsSnapshot', 'buildSingleSessionMirror', 'buildMirrorWarmSnapshots', 'buildModelsSnapshot',
     'promptOnce', 'promptErrorObject', 'MODEL_UNAVAILABLE_ERROR', 'sendIdempotencyStateOf',
-    'completionStateOf', 'sessionModelsStateOf', 'invalidateSessionModels', 'invalidateSessionList',
+    'sessionModelsStateOf', 'invalidateSessionModels', 'invalidateSessionList',
     'listTitle', 'deriveMessages', 'resolveEventAttachments', 'unwrap', 'handleSessions',
     'handleSession', 'handleMessages', 'handleSend', 'handleCommands', 'handleSessionRead',
     'handleSessionAttachment',
@@ -437,10 +444,12 @@ test('sessions.js 只剩会话列表，每个子模块各守一个领域', () =>
     'handleSessionSearch', 'handleAgentPresets', 'handleNew', 'handleGoalAction', 'handleQueueUpdate',
     // 正文水位探针（App 进对话前问「正文到哪了」）：现读一小段宿主日志尾巴算消息水位。
     'handleSessionHead',
+    // 子会话行（清单不再下发子会话后，团队看板按父会话取）。
+    'handleSessionChildren',
   ];
   const table = sessions.slice(sessions.indexOf('module.exports = {'));
   const exported = [...table.matchAll(/^  ([A-Za-z_]\w*),$/gm)].map((m) => m[1]);
-  assert.deepEqual(exported.sort(), [...FACADE].sort(), 'sessions.js 的导出面变了（拆分前 37 个，加单图重取与正文水位探针后 39 个）');
+  assert.deepEqual(exported.sort(), [...FACADE].sort(), 'sessions.js 的导出面变了（拆分前 37 个，加单图重取、正文水位探针与子会话行后 40 个）');
   // 实现必须来自子模块：导出表里出现一个本文件没 require 过的名字，就有人手抄了一份。
   const prelude = sessions.slice(0, sessions.indexOf('module.exports = {'));
   for (const name of exported) {

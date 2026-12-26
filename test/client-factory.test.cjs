@@ -1,10 +1,11 @@
 /** 客户端服务、界面与嵌入声明的生命周期行为测试；图标物化时把 inject 的 tf 一并传给组件。 */
 // 2026-11-24：反馈附件补 plugin_source / activated_at / shell_changed，并加对应变异。
 // 2026-12-07：网页里设置卡片 / 电脑图标的链接改走同源地址，宿主地址仅桌面壳用；补反馈 2917 回归。
+// 2026-12-15：远程电脑页「在浏览器里打开」补回归——桌面壳里走页面导航，网页里开同源窗口。
 'use strict';
 
 /**
- * 客户端行为测试覆盖控制台与电脑插件目录，两套界面的词条保持中英对应。
+ * 客户端行为测试覆盖控制台，两套界面的词条保持中英对应。
  * 本机与局域网直接进入管理页，只有公网入口开启两小时窗口。
  *
  * 它是整个仓库唯一「拆不开」的源文件：注册进 `window.__ModuleLoader__`，工厂收到的
@@ -1128,7 +1129,7 @@ test('字典覆盖两张界面，中英一一对应', () => {
     'footerPending', 'footerRemoteOpen', 'footerSidecarBad', 'footerTunnelBad',
     'heading', 'iconComputer', 'iconHidden', 'iconKeepOne', 'iconPhone', 'iconSaveFailed',
     'iconShown', 'iconsHint', 'iconsTitle', 'loadFailed', 'nav', 'openFailed', 'openHint', 'openPanel', 'panelMissing', 'panelPending',
-    'pluginPageMissing', 'pluginPages', 'pluginPagesEmpty', 'pluginPagesHint', 'remoteConsoleTitle',
+    'remoteConsoleTitle',
     'restartNoticeBody', 'restartNoticeButton', 'restartNoticeClose', 'restartNoticeHint', 'restartNoticeTitle'
   ]);
   assert.equal(env.effects.some((e) => String(e.label).includes('dictionaries')), true);
@@ -1487,8 +1488,9 @@ test('电脑图标插在设置那一行、手机图标右边，显示器图形�
   assert.equal(remote.children[0].children.length, 3, '显示器图形：屏幕 + 底座 + 中柱');
   assert.match(remote.children[0].children[0].attrs.d, /^M4\.5 3\.5h15/);
   assert.equal(remote.attrs['aria-label'], '打开远程电脑');
-  // 网页环境电脑图标同样走同源：宿主地址是 Host 头拼出的回环，挂到 href 上点开打不开（反馈 2917）。
-  assert.equal(remote.attrs.href, panelPageOf());
+  // 网页环境电脑图标走同源远程电脑页：宿主地址是 Host 头拼出的回环，挂到 href 上点开打不开（反馈 2917）；
+  // href 还得是远程电脑独立页而非控制台基页，否则中键/新标签打开进错页。
+  assert.equal(remote.attrs.href, remotePageOf());
   assert.equal(remote.attrs.target, '_blank');
   // 展开态下电脑图标不该同时在自己那一行里画第二颗。
   assert.equal(env.renderRemoteFooter(), null);
@@ -2134,9 +2136,43 @@ test('桌面壳里页面发 open-browser：交给页面导航开系统浏览器�
   assert.equal(env.openedWindows.length, 0, '壳里不许再走 window.open');
   assert.equal(
     env.sandbox.window.location.href,
-    readyStatus().panelUrl,
-    '把宿主报的绝对地址交给页面导航，由壳转给系统浏览器',
+    `${readyStatus().panelUrl}/console`,
+    '把宿主报的控制台绝对地址交给页面导航，由壳转给系统浏览器',
   );
+  assert.equal(consoleFrame(env), undefined, '开出去就把这一窗收掉');
+});
+
+test('远程电脑页发 open-browser：桌面壳里交给页面导航，不走被拒的 window.open', async () => {
+  // 远程电脑那一窗曾直接 window.open：壳里一律被拒，只剩一句「浏览器拦掉了新窗口」，
+  // 按钮点了跟没点一样。正路与控制台同档——宿主报的绝对地址交给页面导航，由壳转系统浏览器。
+  const { env } = clickEnv({ panelScope: 'loopback', pageProtocol: 'dsh-app:' });
+  env.renderRemoteFooter({}, { wide: false });
+  await env.hooks.flush();
+  const icon = env.renderRemoteFooter({}, { wide: false });
+  await icon.props.onClick({ preventDefault() {} });
+  await settle();
+  sendPanelAction(env, 'open-browser');
+  await settle();
+  assert.equal(env.openedWindows.length, 0, '壳里不许再走 window.open');
+  assert.equal(
+    env.sandbox.window.location.href,
+    `${readyStatus().panelUrl}/remote`,
+    '把宿主报的远程电脑页绝对地址交给页面导航，由壳转给系统浏览器',
+  );
+  assert.equal(consoleFrame(env), undefined, '开出去就把这一窗收掉');
+});
+
+test('远程电脑页发 open-browser：网页里开同源的远程电脑页', async () => {
+  const { env } = clickEnv({ panelScope: 'loopback' });
+  env.renderRemoteFooter({}, { wide: false });
+  await env.hooks.flush();
+  const icon = env.renderRemoteFooter({}, { wide: false });
+  await icon.props.onClick({ preventDefault() {} });
+  await settle();
+  sendPanelAction(env, 'open-browser');
+  await settle();
+  assert.equal(env.openedWindows.length, 1, '网页里按一下开一个窗口');
+  assert.equal(env.openedWindows[0].location.href, remotePageOf(), '开的是同源的远程电脑页');
   assert.equal(consoleFrame(env), undefined, '开出去就把这一窗收掉');
 });
 
@@ -2551,10 +2587,44 @@ test('方向一：DSH 0.2.3 形状——sessionStatus 是独立服务，靠 refl
   assert.deepEqual(bodiesOf(env, DESKTOP_READ_ENDPOINT), [{ sessionIds: ['s1'] }]);
 });
 
+test('方向一：DSH 0.4 形状——关联键改用冒号，同样能灭灯', async () => {
+  const store = statusStore([['s1', { completionUnread: true }]]);
+  const env = materialize({
+    storage: createStorage({ 'other.key': '{}' }),
+    services: { uiSession: {}, 'uiSession:sessionStatus': store },
+  });
+  await settle();
+  await env.timers.tick(2000);
+  assert.deepEqual(bodiesOf(env, DESKTOP_READ_ENDPOINT), []);
+
+  store.set([['s1', { completionUnread: false }]]);
+  await env.timers.tick(2000);
+  assert.deepEqual(bodiesOf(env, DESKTOP_READ_ENDPOINT), [{ sessionIds: ['s1'] }]);
+});
+
+test('冒号键与点号键同时存在时优先读 0.4 的冒号键', async () => {
+  const colon = statusStore([['s1', { completionUnread: true }]]);
+  const dotted = statusStore([['s1', { completionUnread: true }]]);
+  const env = materialize({
+    storage: createStorage({ 'other.key': '{}' }),
+    services: { uiSession: {}, 'uiSession:sessionStatus': colon, 'uiSession.sessionStatus': dotted },
+  });
+  await settle();
+  await env.timers.tick(2000);
+  colon.set([['s1', { completionUnread: false }]]);
+  await env.timers.tick(2000);
+  assert.deepEqual(bodiesOf(env, DESKTOP_READ_ENDPOINT), [{ sessionIds: ['s1'] }]);
+  const beforeDotted = bodiesOf(env, DESKTOP_READ_ENDPOINT).length;
+  dotted.set([['s1', { completionUnread: false }]]);
+  await env.timers.tick(2000);
+  assert.equal(bodiesOf(env, DESKTOP_READ_ENDPOINT).length, beforeDotted, '点号键不该再被当成只读来源');
+});
+
 test('状态表读取必须兼容两种宿主，且 inject 只钉父服务', () => {
   // 源码守卫：把子服务名加进 inject 会让 0.2.2 那整条 effect 因依赖永不满足而停摆，
-  // 裸读嵌套属性又会在 0.2.3 被 inject 门禁拒绝。两代都要靠 reflect.get 直取 + 属性回退。
+  // 裸读嵌套属性又会在 0.2.3 被 inject 门禁拒绝。0.4 冒号优先、老宿主点号回退。
   assert.match(SOURCE, /readSessionStatusStore\(scope, uiSession\)/);
+  assert.match(SOURCE, /reflect\.get\('uiSession:sessionStatus', false\)/);
   assert.match(SOURCE, /reflect\.get\('uiSession.sessionStatus', false\)/);
   assert.match(SOURCE, /withClientServices\(ctx, \['uiSession'\], 'uiSession'/);
   assert.equal(

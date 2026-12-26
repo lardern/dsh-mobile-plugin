@@ -1,3 +1,8 @@
+// 2026-12-23：修首次引导第 4 步死锁——远程控制已开就算有可用线路；自动开启失败后按次数重试并留手动入口（反馈 6600:19713）。
+// 2026-12-21：防火墙行下方补一句「端口规则读不到、需要管理员权限」的提示，跟随自检返回的标记。
+// 本次改动：进页地址清单拉取失败会重试并补触发自动开直连；自检接口没通时如实说「自检没做成」，不再冒充「读不到防火墙状态」。
+// 2026-12-15：引导页自适应：内容只在有富余空间时垂直居中，二维码与放大图按可用宽度保持方形。
+// 2026-12-15：整页不显示右侧赞助合作入口；第一页标题/提示换成「下载APP」与「你得先下载APP然后才可以绑定设备」，下载区换成官网三端链接。
 // 2026-12-07：回环被宿主 403 拒绝时单独说「电脑端没允许浏览器访问」，不再显示端口被抢占。
 // 2026-11-28：宿主状态里的错误文案不再原样塞进提示，外文界面收成通用失败。
 // 2026-11-27：修引导页第三页「下一步」误留在第三页（setStep(3)），小白走到配网络就再也到不了扫码页；改为进第四页。
@@ -11,6 +16,7 @@
 // 2026-11-25：引导页加「跳过」出口——不想接服务商的人也能进控制台自己配线路。
 // 2026-11-25：直连那一行复用错误档带回环 health 被抢的原因。
 // 用途：首次接入引导页；错误处可直接提交脱敏摘要与诊断附件，并回显反馈编号。
+// 2026-12-15：一键搭建配出的 FRP 线路也算已就绪，配完 FRP 照样能取码进下一步。
 /**
  * 首次接入引导（四步）：宿主还没配过、或走 `/api/relay/panel/setup` 时进这一页。
  *
@@ -48,7 +54,8 @@ import { PanelWindowActions } from './components/PanelWindowActions.tsx'
 import { PortConflictDialog, portConflictReason } from './components/PortConflictDialog.tsx'
 import { ConsoleThemeToggle } from './components/ThemeToggle.tsx'
 import { connectionFeedbackFacts } from './lib/feedback-diagnostics.ts'
-import { DownloadChannelsGrid } from './components/DownloadAppButton.tsx'
+import { DownloadPlatformLinks } from './components/DownloadAppButton.tsx'
+import { usePartnerRailVisibility } from './lib/partner-rail.ts'
 import { FirewallDialog } from './components/FirewallDialog.tsx'
 import { InfoList, InfoRow, ToneValue } from './components/InfoRow.tsx'
 import { PROVIDER_LOOK } from './components/ProviderLook.tsx'
@@ -113,6 +120,8 @@ export function Onboarding({ onDone }: Props) {
   const [connecting, setConnecting] = useState(false)
   const [connectionAttemptSettled, setConnectionAttemptSettled] = useState(false)
   const [addresses, setAddresses] = useState<AddressBook | null>(null)
+  /** 地址清单拉取已经结束（成功，或重试后仍失败）：自动开直连不必再等它。 */
+  const [addressesSettled, setAddressesSettled] = useState(false)
   const [pairing, setPairing] = useState<PairingInfo | null>(null)
   const [pairingError, setPairingError] = useState('')
   const [preferred, setPreferred] = useState('')
@@ -122,6 +131,7 @@ export function Onboarding({ onDone }: Props) {
   const region = chosenRegion ?? defaultRegionOf(language)
   /** 走到第几页：1 下载 App、2 选个方式、3 配网络、4 扫码连接。 */
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1)
+  usePartnerRailVisibility(false)
   /** 第四页出码前的自检结果：码里的地址宿主真拨了一遍。 */
   const [check, setCheck] = useState<PairingCheck | null>(null)
   const [checkRunning, setCheckRunning] = useState(false)
@@ -186,16 +196,31 @@ export function Onboarding({ onDone }: Props) {
 
   /** 地址清单：决定二维码里哪条局域网排最前，所以它先到、并且取不到不挡路。 */
   useEffect(() => {
-    void (async () => {
+    let cancelled = false
+    let timer: number | undefined
+    const load = async (attempt: number) => {
       try {
         const book = await apiGet<AddressBook>('/api/relay/addresses')
+        if (cancelled) return
         setAddresses(book)
         setPreferred(defaultPreferred(book))
+        setAddressesSettled(true)
       } catch {
-        setAddresses(null)
+        if (cancelled) return
+        // 进页这一发可能只是暂时没通（网关抖动、宿主刚起来）：先重试，别把自动开直连一起钉死。
+        if (attempt < 3) {
+          timer = window.setTimeout(() => void load(attempt + 1), 2000)
+          return
+        }
+        setAddressesSettled(true)
         setConnectionAttemptSettled(true)
       }
-    })()
+    }
+    void load(1)
+    return () => {
+      cancelled = true
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
   }, [])
 
   /** 宿主状态：进页就取。 */
@@ -217,12 +242,27 @@ export function Onboarding({ onDone }: Props) {
   const openedRef = useRef(false)
   useEffect(() => {
     if (openedRef.current) return
-    if (addresses === null || status === null) return
+    if (!addressesSettled || status === null) return
     openedRef.current = true
     if (status.enabled) return
     void connect()
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 只要第一次那一轮
-  }, [addresses, status])
+  }, [addressesSettled, status])
+
+  /**
+   * 进页那一发自动开远程控制可能撞上宿主刚起来，失败后按次数重试；
+   * 不补这一轮，一次性 connect() 失败就把人钉在没有二维码也没有开启入口的第 4 步。
+   */
+  const connectRetries = useRef(0)
+  useEffect(() => {
+    if (!error || status?.enabled || connectRetries.current >= 3) return
+    const timer = window.setTimeout(() => {
+      connectRetries.current += 1
+      void connect()
+    }, 2000)
+    return () => window.clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在自动开启失败后重试，最多三次
+  }, [error, status?.enabled])
 
   /**
    * 国际：Cloudflare 快隧道自动开（用户点进引导页就该能扫）。
@@ -287,7 +327,16 @@ export function Onboarding({ onDone }: Props) {
   /** 服务商清单（主推排最前）+ 当前地区是否已有能用的线路。 */
   const providers = onboardingProvidersOf(region)
   const readyCtx = { status: status as StatusView }
-  const anyReady = status !== null && regionHasReadyRoute(region, readyCtx)
+  /**
+   * 远程控制已开本身就够了：宿主 `/api/relay/pairing` 会从中转 / 局域网 / 兜底里选地址出码。
+   * 中转一连上，Cloudflare 兜底会按「别处线路可用」停掉，若还只看服务商线路，这里会变 false，
+   * 与出码、下一步互斥，明明手动开完远程控制就能出码却卡死在引导页。
+   */
+  const anyReady =
+    status !== null &&
+    (status.enabled ||
+      regionHasReadyRoute(region, readyCtx) ||
+      (status.frp?.running === true && Boolean(status.frp?.remoteAddress)))
   /** 只有还需要整页配置的服务商才会占满一屏；能原地接上的（ZeroNews）不在这里。 */
   const ActivePage = providers.find((entry) => entry.provider === providerOpen && entry.Page)?.Page ?? null
 
@@ -341,11 +390,14 @@ export function Onboarding({ onDone }: Props) {
   }, [step, status?.enabled])
 
   const showSelfcheckVerdict =
+    selfcheck.data !== null &&
     status !== null &&
     connectionAttemptSettled &&
     !selfcheck.checking &&
     selfcheckVerdict !== 'ok' &&
     !(selfcheckVerdict === 'not-listening' && anyReady)
+  /** 自检接口本身没通（不是宿主说「查不到防火墙」）：如实报接口失败，别落到 unknown 那句话。 */
+  const selfcheckFailed = selfcheck.data === null && !selfcheck.checking && selfcheck.error !== ''
 
   async function applyAuto(toggle: boolean) {
     if (busy || connecting) return
@@ -578,7 +630,10 @@ export function Onboarding({ onDone }: Props) {
   ]
 
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center gap-4 px-6 pt-6 pb-24">
+    <main className="flex min-h-screen flex-col items-center gap-4 px-6 pt-6 pb-24">
+      {/* 用自动外边距代替 justify-center：内容比视口高时边距收成 0，页顶不会被顶出屏幕；
+          自检结果这类动态内容出现时，也不会把整页从中间重新推一遍。 */}
+      <div className="my-auto flex w-full max-w-4xl flex-col gap-4">
       <div className="flex w-full max-w-4xl flex-wrap items-center justify-end gap-1">
         <LanguageMenu />
         <ConsoleThemeToggle />
@@ -635,7 +690,7 @@ export function Onboarding({ onDone }: Props) {
           <div className="flex flex-col gap-3 p-4">
             <p className="text-center text-sm font-medium text-foreground-strong">{t('panel.download.title')}</p>
             <p className="text-center text-xs leading-5 text-foreground-muted">{t('panel.onboarding.installAppHint')}</p>
-            <DownloadChannelsGrid />
+            <DownloadPlatformLinks />
           </div>
           <div className="flex items-center justify-end gap-2 px-4 pb-4">
             <Button variant="primary" onClick={() => setStep(2)}>
@@ -771,10 +826,10 @@ export function Onboarding({ onDone }: Props) {
                   onClick={() => setQrZoomOpen(true)}
                   aria-label={`${t('panel.pairing.qrZoom')}：${t('panel.pairing.qr')}`}
                 >
-                  <div className="size-[320px] max-w-full rounded-lg bg-white p-3 [&_svg]:h-full [&_svg]:w-full" dangerouslySetInnerHTML={{ __html: qrSvg }} />
+                  <div className="aspect-square w-full max-w-[320px] rounded-lg bg-white p-3 [&_svg]:h-full [&_svg]:w-full" dangerouslySetInnerHTML={{ __html: qrSvg }} />
                 </button>
               ) : (
-                <div className="flex size-[320px] max-w-full items-center justify-center rounded-lg border border-border-muted p-4 text-center text-xs leading-5 text-foreground-muted">
+                <div className="flex aspect-square w-full max-w-[320px] items-center justify-center rounded-lg border border-border-muted p-4 text-center text-xs leading-5 text-foreground-muted">
                   {checkRunning ? (
                     <span className="flex flex-col items-center gap-2">
                       <Spinner />
@@ -842,6 +897,10 @@ export function Onboarding({ onDone }: Props) {
                 </InfoRow>
               </InfoList>
 
+              {firewallInfo.note ? (
+                <p className={`mt-2 text-sm leading-relaxed break-words ${toneText.warn}`}>{firewallInfo.note}</p>
+              ) : null}
+
               {/* 自检的结论单独说一句：只有外部线路通了才配得上「可以扫码了」，
                   只有拨自己通则必须说清「手机能不能连上还没验证」。 */}
               {checkSummary?.remoteOk ? (
@@ -853,6 +912,13 @@ export function Onboarding({ onDone }: Props) {
               {loopbackInfo ? (
                 <p className={`mt-2 text-sm leading-relaxed break-words ${toneText[loopbackInfo.state === 'ok' ? 'ok' : loopbackInfo.state === 'blocked' ? 'error' : 'warn']}`}>
                   {t('panel.onboarding.check.loopback')}：{t(loopbackInfo.state === 'ok' ? 'panel.onboarding.check.reachable' : loopbackInfo.state === 'blocked' ? 'panel.onboarding.check.unreachable' : loopbackInfo.state === 'browser-disabled' ? 'panel.onboarding.check.browserDisabled' : 'panel.selfcheck.notChecked')}{loopbackInfo.state === 'browser-disabled' || !loopbackInfo.reason ? '' : ` · ${loopbackInfo.reason}`}
+                </p>
+              ) : null}
+
+              {selfcheckFailed ? (
+                <p className={`mt-2 text-sm leading-relaxed break-words ${toneText.warn}`}>
+                  {t(selfcheck.missing ? 'panel.selfcheck.unavailable' : 'panel.selfcheck.failed')}
+                  {selfcheck.missing || !selfcheck.error ? '' : ` · ${selfcheck.error}`}
                 </p>
               ) : null}
 
@@ -884,6 +950,11 @@ export function Onboarding({ onDone }: Props) {
             <Button variant="ghost" size="sm" disabled={checkRunning} onClick={() => void startCheck()}>
               {t('panel.onboarding.check.retry')}
             </Button>
+            {!status?.enabled ? (
+              <Button variant="ghost" size="sm" disabled={busy || connecting} onClick={() => void connect()}>
+                {t('panel.onboarding.connectRelay')}
+              </Button>
+            ) : null}
             <Button variant="primary" disabled={!anyReady} onClick={enterNow}>
               {anyReady ? t('panel.onboarding.enterPlugin') : t('panel.onboarding.providerNotReady')}
             </Button>
@@ -908,6 +979,7 @@ export function Onboarding({ onDone }: Props) {
           </div>
         </div>
       ) : null}
+      </div>
 
       <FirewallDialog open={firewallOpen} onOpenChange={setFirewallOpen} port={lanPortText} />
       <PortConflictDialog
@@ -923,7 +995,7 @@ export function Onboarding({ onDone }: Props) {
           <DialogBody>
             <div className="flex flex-col items-center gap-3">
               <div className="flex items-center justify-center rounded-md bg-white p-4">
-                {qrReady ? <div className="size-[min(72vh,600px)] [&_svg]:h-full [&_svg]:w-full" dangerouslySetInnerHTML={{ __html: qrSvg }} /> : null}
+                {qrReady ? <div className="aspect-square w-full max-w-[min(72vh,600px)] [&_svg]:h-full [&_svg]:w-full" dangerouslySetInnerHTML={{ __html: qrSvg }} /> : null}
               </div>
             </div>
           </DialogBody>

@@ -353,7 +353,9 @@ hex 还是 base64），先修到全绿再联调。
 
 **状态与连接**
 
-- `/api/mobile/v1/status` — 心跳与状态快照（中转地址、p2p 状态、`controlReportEnabled` 等）。
+- `/api/mobile/v1/status` — 心跳与状态快照（中转地址、p2p 状态、`control` 三格等）。
+  `control: {url, token, readToken?}` 是总控入口与这台实例的设备令牌，App 用它登记推送令牌；
+  宿主还没连上总控时为 `null`。地址目录上报已下线，`controlReportEnabled` 不再下发。
 - `/api/mobile/v1/connection-info` — 局域网 / IPv6 直连候选地址。
 - `/api/mobile/v1/tunnel` — 直连隧道地址申请。
 - `/api/mobile/v1/p2p/rendezvous` — 点对点隧道会合。
@@ -375,6 +377,17 @@ hex 还是 base64），先修到全绿再联调。
 - `/api/mobile/v1/session/stats`、`/stats/overview`、`/session/search`
 - `/api/mobile/v1/session/goal`、`/session/queue/update`、`/commands`
 - `/api/mobile/v1/session/stream`（流式响应）、`/events/stream`（设备事件流）
+
+**目录缓存与变更信号**
+
+- `/api/mobile/v1/commands` 的 `sessionId` 可以省略：不带时回这台设备最近一次问到的命令目录
+  副本（一条都没问过就是空表）。命令注册表变更后副本作废，下次再问就重新攒。
+- 带会话号时，如果这条会话当前不是活动 Agent（闲置对话），宿主命令注册表查不到它。插件会
+  先把它按需恢复成活动 Agent（与打开一条会话同一条路，`session/follow` 带 `activate`）再取
+  目录；同一个会话有冷却，不会反复唤醒。恢复不了就照旧回空表。
+- 设备事件流会推 `device/catalog-changed`：`{ kinds: ['commands' | 'models'], at }`，只说哪几类
+  目录变了、不带内容。客户端收到把对应缓存作废；正开着相关面板的再回源一次即可。这条信号
+  只来自电脑上的真实变更（装 / 卸插件、加模型渠道），没有轮询。
 - `/api/mobile/v1/question/respond`、`/approval/respond`
 
 **agent 预设**
@@ -445,7 +458,8 @@ hex 还是 base64），先修到全绿再联调。
 
 **中转控制**
 
-- `/api/mobile/v1/relay/config`、`/config/save`、`/enabled`、`/pairing-code`、`/revoke-all`
+- `/api/mobile/v1/relay/config` — 只读投影：当前配置、运行状态与地址候选。改配置只走电脑面板（控制面 `/api/relay/*`），手机侧没有写入口。
+- `/api/mobile/v1/relay/enabled`、`/pairing-code`、`/revoke-all`
 - `/api/mobile/v1/relay/reconnect`、`/restart-sidecar`、`/check-port`、`/probe`、`/diagnostics`
 
 ---

@@ -25,6 +25,65 @@
   ],
   "plugins": [
     {
+      "name": "dsh-caileme",
+      "url": "https://github.com/Azhu9701/dsh-caileme",
+      "repository": {
+        "url": "https://github.com/Azhu9701/dsh-caileme"
+      },
+      "owner": "Azhu9701",
+      "title": {
+        "zh-Hans": "采了么",
+        "zh-Hant": "採了麼",
+        "en": "CaiLeMe",
+        "ja": "CaiLeMe",
+        "ko": "CaiLeMe",
+        "de": "CaiLeMe",
+        "es": "CaiLeMe",
+        "fr": "CaiLeMe",
+        "pt": "CaiLeMe",
+        "ru": "CaiLeMe",
+        "tr": "CaiLeMe"
+      },
+      "description": {
+        "zh-Hans": "通过配对电脑查找公开的 AI 福利，在手机上按周期筛选免费额度，查看官方规则并前往官网自行领券。",
+        "zh-Hant": "透過已配對的電腦查找公開的 AI 優惠，在手機上按週期篩選免費額度，查看官方規則並前往官網自行領券。",
+        "en": "Find public AI offers through your paired computer. On your phone, filter free allowances by period, check the terms and follow the provider’s link to claim a coupon.",
+        "ja": "ペアリングしたパソコンで公開中の AI 特典を検索します。スマートフォンで無料利用枠を期間別に絞り込み、条件を確認して公式サイトでクーポンを受け取れます。",
+        "ko": "연결된 컴퓨터로 공개된 AI 혜택을 찾습니다. 휴대폰에서 무료 이용 한도를 주기별로 필터링하고 조건을 확인한 뒤 공식 사이트에서 직접 쿠폰을 받으세요.",
+        "de": "Finde über deinen gekoppelten Computer öffentliche KI-Angebote. Filtere auf dem Smartphone kostenlose Kontingente nach Zeitraum, prüfe die Bedingungen und hol dir Gutscheine direkt beim Anbieter.",
+        "es": "Busca ofertas públicas de IA a través del ordenador vinculado. En el móvil, filtra las cuotas gratuitas por periodo, consulta las condiciones y solicita cupones en la web oficial del proveedor.",
+        "fr": "Trouvez les offres publiques d’IA via l’ordinateur associé. Sur votre téléphone, filtrez les quotas gratuits par période, consultez les conditions et obtenez des bons de réduction sur le site officiel du fournisseur.",
+        "pt": "Encontre ofertas públicas de IA pelo computador pareado. No celular, filtre as cotas gratuitas por período, confira as condições e obtenha cupons no site oficial do provedor.",
+        "ru": "Ищите общедоступные предложения ИИ-сервисов через подключённый компьютер. На телефоне отфильтруйте бесплатные лимиты по периоду, изучите условия и получите купоны на официальном сайте сервиса.",
+        "tr": "Eşleştirilmiş bilgisayarınız üzerinden herkese açık yapay zekâ tekliflerini bulun. Telefonunuzda ücretsiz kotaları döneme göre filtreleyin, koşulları inceleyin ve kuponları sağlayıcının resmî sitesinden alın."
+      },
+      "npm": "dsh-caileme",
+      "category": "tools",
+      "stars": 0,
+      "downloads": null,
+      "icon": "https://raw.githubusercontent.com/Azhu9701/dsh-caileme/main/extensions/caileme/icon.png",
+      "screenshots": [],
+      "capabilities": [
+        "host.data"
+      ],
+      "added": "2026-12-14",
+      "version": "0.9.9",
+      "purpose": "从配对电脑查询公开 AI 福利，筛选额度和周期，查看官方领券入口。不会读取个人台账、密钥或提交领取。",
+      "publicUrl": "https://ai-hub.wnluo.com/extensions/dsh-caileme.caileme/",
+      "extensions": [
+        {
+          "slug": "dsh-caileme.caileme",
+          "name": "采了么 CaiLeMe",
+          "purpose": "从配对电脑查询公开 AI 福利，筛选额度和周期，查看官方领券入口。不会读取个人台账、密钥或提交领取。",
+          "sourceUrl": "https://github.com/Azhu9701/dsh-caileme",
+          "publicUrl": "https://ai-hub.wnluo.com/extensions/dsh-caileme.caileme/",
+          "capabilities": [
+            "host.data"
+          ]
+        }
+      ]
+    },
+    {
       "name": "dsh-magpie-plugin",
       "url": "https://github.com/WNLUO/dsh-magpie-plugin",
       "repository": {
@@ -69,7 +128,6 @@
       "added": "2026-11-18",
       "version": "0.1.1",
       "purpose": "在手机上管理电脑上的 magpie 智能体、服务商、路由与用量，数据经已配对宿主读取。",
-      "ageRating": null,
       "publicUrl": "https://ai-hub.wnluo.com/extensions/dsh-magpie-plugin.magpie/",
       "extensions": [
         {
@@ -78,7 +136,6 @@
           "purpose": "在手机上管理电脑上的 magpie 智能体、服务商、路由与用量，数据经已配对宿主读取。",
           "sourceUrl": "https://github.com/WNLUO/dsh-magpie-plugin",
           "publicUrl": "https://ai-hub.wnluo.com/extensions/dsh-magpie-plugin.magpie/",
-          "ageRating": null,
           "capabilities": [
             "content.read",
             "card.write",
@@ -135,7 +192,6 @@
       "added": "2026-11-30",
       "version": "0.12.5",
       "purpose": null,
-      "ageRating": null,
       "publicUrl": null,
       "extensions": [
         {
@@ -144,7 +200,6 @@
           "purpose": "在手机上管理已配对电脑的邻座房间，向房间或电脑收件箱发送文件、提示词卡片、技能和插件包，并申请安装技能或插件。允许 App 保存草稿后，可恢复未发送的留言和提示词。",
           "sourceUrl": "https://github.com/Azhu9701/dsh-nearby",
           "publicUrl": "https://ai-hub.wnluo.com/extensions/dsh-nearby.nextseat/",
-          "ageRating": null,
           "capabilities": [
             "host.data",
             "file.pick",
@@ -175,17 +230,17 @@
         "tr": "StackCompass"
       },
       "description": {
-        "zh-Hans": "在手机上查看项目的技术栈风险与 GitHub 热门榜，按风险高低优先看该升级的组件。",
-        "zh-Hant": "在手機上查看專案的技術棧風險與 GitHub 熱門榜，依風險高低優先看該升級的元件。",
-        "en": "View a project's tech-stack risks and GitHub trending on your phone, ordered so the components worth upgrading come first.",
-        "ja": "プロジェクトの技術スタックのリスクと GitHub のトレンドをスマートフォンで確認でき、アップグレードすべきコンポーネントをリスク順に表示します。",
-        "ko": "휴대폰에서 프로젝트의 기술 스택 위험과 GitHub 트렌드를 확인하고, 업그레이드할 컴포넌트를 위험도 순으로 보여줍니다.",
-        "de": "Zeigt auf dem Smartphone die Technologie-Risiken eines Projekts und GitHub-Trending an, sortiert nach dem, was zuerst aktualisiert werden sollte.",
-        "es": "Consulta en el móvil los riesgos del stack tecnológico y el trending de GitHub de un proyecto, ordenados por lo que conviene actualizar primero.",
-        "fr": "Affichez sur votre mobile les risques de la pile technologique et le trending GitHub d'un projet, classés par composants à mettre à jour en priorité.",
-        "pt": "Veja no celular os riscos da pilha tecnológica e o trending do GitHub de um projeto, ordenados pelos componentes que valem atualizar primeiro.",
-        "ru": "Просматривайте на телефоне риски технологического стека и тренды GitHub проекта в порядке приоритета обновления компонентов.",
-        "tr": "Bir projenin teknoloji yığını risklerini ve GitHub trendlerini telefonda görüntüleyin; önce güncellenmesi gereken bileşenler öne çıkar."
+        "zh-Hans": "阅读 GitHub 热门项目的完整简介，切换项目查看技术栈风险，在电脑端校验后逐项确认更新。",
+        "zh-Hant": "閱讀 GitHub 熱門專案的完整簡介，切換專案查看技術棧風險，在電腦端檢查後逐項確認更新。",
+        "en": "Read full GitHub Trending descriptions, switch projects to review dependency risks, and confirm individual updates after desktop checks.",
+        "ja": "GitHub トレンドの説明を全文で読み、プロジェクトを切り替えて依存関係のリスクを確認し、デスクトップでの検証後に更新を個別に承認できます。",
+        "ko": "GitHub 인기 프로젝트의 전체 소개를 읽고 프로젝트를 전환해 의존성 위험을 살펴보며, 데스크톱에서 검증한 뒤 업데이트를 개별적으로 승인할 수 있습니다.",
+        "de": "Lesen Sie vollständige Beschreibungen auf GitHub Trending, wechseln Sie zwischen Projekten und bestätigen Sie einzelne Updates nach der Prüfung auf dem Desktop.",
+        "es": "Lee las descripciones completas de GitHub Trending, cambia de proyecto para revisar los riesgos de las dependencias y confirma cada actualización tras la comprobación en el ordenador.",
+        "fr": "Lisez les descriptions complètes de GitHub Trending, changez de projet pour évaluer les risques des dépendances et confirmez chaque mise à jour après vérification sur ordinateur.",
+        "pt": "Leia as descrições completas do GitHub Trending, alterne entre projetos para avaliar os riscos das dependências e confirme cada atualização após a verificação no computador.",
+        "ru": "Читайте полные описания из GitHub Trending, переключайтесь между проектами для оценки рисков зависимостей и подтверждайте обновления по одному после проверки на компьютере.",
+        "tr": "GitHub Trending açıklamalarının tamamını okuyun, bağımlılık risklerini incelemek için proje değiştirin ve masaüstü denetiminden sonra güncellemeleri tek tek onaylayın."
       },
       "npm": "dsh-stack-compass",
       "category": "dev",
@@ -197,18 +252,16 @@
         "host.data"
       ],
       "added": "2026-12-10",
-      "version": "1.5.5",
+      "version": "1.8.0",
       "purpose": null,
-      "ageRating": null,
       "publicUrl": null,
       "extensions": [
         {
           "slug": "dsh-stack-compass.stack-compass",
           "name": "技术罗盘 StackCompass",
-          "purpose": "在手机上读取电脑端同一项目的技术栈风险卡片（颜色与进度条表示版本差距）与 GitHub 热门榜（今日/本周），只读展示，不执行仓库脚本。",
+          "purpose": "阅读开源早报，切换电脑端项目，查看技术栈风险。更新前需在电脑端校验，确认更新后可能修改项目、插件或 Skill。",
           "sourceUrl": "https://github.com/Azhu9701/dsh-stack-compass",
           "publicUrl": "https://ai-hub.wnluo.com/extensions/dsh-stack-compass.stack-compass/",
-          "ageRating": null,
           "capabilities": [
             "host.data"
           ]

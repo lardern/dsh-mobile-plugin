@@ -1,3 +1,4 @@
+// 2026-12-25：默认收件桶按会话分，begin 必须带 sessionId。
 // v2 begin 回执补上契约里的 receivedBytes:0（字节 ACK 能力声明）。
 'use strict';
 
@@ -167,14 +168,18 @@ async function serve(inbox) {
   return {
     // 老客户端：明文 JSON，一个信封头都不带。
     postPlain: async (routePath, body) => {
+      const payload = routePath === '/upload/begin' && body && typeof body === 'object'
+        ? { sessionId: 's1', ...body } : body;
       const response = await fetch(base + API_PREFIX + routePath, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: typeof body === 'string' ? body : JSON.stringify(body),
+        body: typeof payload === 'string' ? payload : JSON.stringify(payload),
       });
       return { status: response.status, body: await response.json() };
     },
-    post: async (routePath, body) => send(routePath, sealJsonRequest(API_PREFIX + routePath, body)),
+    // 除显式指定会话的用例外，统一按 s1 发；真实 App 每条上传都会带 sessionId。
+    post: async (routePath, body) => send(routePath, sealJsonRequest(API_PREFIX + routePath,
+      routePath === '/upload/begin' && body && typeof body === 'object' ? { sessionId: 's1', ...body } : body)),
     postBin: async (routePath, uploadId, offset, piece, options) =>
       send(routePath, sealBinChunk(API_PREFIX + routePath, uploadId, offset, piece, options)),
     close: () => new Promise((resolve) => server.close(resolve)),
@@ -208,7 +213,7 @@ async function uploadBin(api, name, payload, pieceSize, caps = { wire: 'bin' }) 
   return { begin, finish: await api.post('/upload/finish', { uploadId: begin.body.uploadId }) };
 }
 
-test('caps 协商：wire=bin 才进 v3，回 4MB/6MB 片长与窗口', async () => {
+test('caps 协商：wire=bin 才进 v3，片长按总字节切到约 16 片、窗口按 6MB 上限', async () => {
   const inbox = tempInbox();
   const api = await serve(inbox);
   try {
@@ -216,7 +221,12 @@ test('caps 协商：wire=bin 才进 v3，回 4MB/6MB 片长与窗口', async () 
     assert.equal(begin.status, 200);
     assert.equal(begin.body.ok, true);
     assert.equal(begin.body.wire, 'bin');
-    assert.equal(begin.body.chunkSize, 4 * 1024 * 1024);
+    // 100 字节的文件落在 256KB 地板；4MB 的照片按 16 片切成 256KB；100MB 放回 4MB。
+    assert.equal(begin.body.chunkSize, 256 * 1024);
+    const photo = await api.post('/upload/begin', { name: 'p.jpg', size: 4 * 1024 * 1024, caps: { wire: 'bin', pipeline: 4 } });
+    assert.equal(photo.body.chunkSize, 256 * 1024);
+    const movie = await api.post('/upload/begin', { name: 'm.bin', size: 100 * 1024 * 1024, caps: { wire: 'bin', pipeline: 4 } });
+    assert.equal(movie.body.chunkSize, 4 * 1024 * 1024);
     assert.equal(begin.body.maxChunkSize, 6 * 1024 * 1024);
     assert.equal(begin.body.pipeline, 4);
     // 窗口 = 片数 × 片长：文档给的那个数（25165824）就是 4 × 6MB。

@@ -1,5 +1,6 @@
 // blob 重推用会话定点补推驱动，绕开全量推送 30s 合流门，避免第二发被挡。
 // blob确认、桥接和停止代次的行为用例与内存源码变异证明。
+// 新一轮先查 offset：命中续传、无进度/老端回退从零，Query帧不混进分片帧序列。
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -12,14 +13,25 @@ const { T } = require('../lib/relay/protocol.js');
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 const frameOf = bytes => ({ scope: 'messages', key: 'session', creds: ['1'.repeat(64)], cipher: Buffer.from(bytes).toString('base64url') });
 
-function fixture(send, Sender = BlobUpload) {
+function fixture(send, Sender = BlobUpload, queryReply = () => ({ query: true, ok: false, error: 'no blob upload in progress' })) {
   const frames = [];
-  const tunnel = { connected: true, ws: { bufferedAmount: 0 }, trySendJson(type, id, body) {
-    frames.push({ type, id, body });
-    return send?.(type, id, body) || 'sent';
-  } };
-  const upload = new Sender(tunnel);
-  return { tunnel, upload, frames };
+  const queries = [];
+  let upload;
+  const tunnel = {
+    connected: true, ws: { bufferedAmount: 0 }, queryTimeoutMs: 40,
+    trySendJson(type, id, body) {
+      if (type === T.blobOffsetQuery) {
+        queries.push({ type, id, body });
+        const reply = queryReply?.(id, body);
+        if (reply) setImmediate(() => upload.onAck(id, reply));
+        return 'sent';
+      }
+      frames.push({ type, id, body });
+      return send?.(type, id, body) || 'sent';
+    },
+  };
+  upload = new Sender(tunnel);
+  return { tunnel, upload, frames, queries };
 }
 
 test('旧中转或无效能力保留id0整包和空cipher刷新，背压传播为失败', async () => {
@@ -35,11 +47,85 @@ test('旧中转或无效能力保留id0整包和空cipher刷新，背压传播�
   await assert.rejects(upload.send(frameOf('x')), /backpressure|closed/);
 });
 
+/* ── creds-only 回执：ok 是续期成功，not ok 是「中转上没有这条」 ───────────── */
+
+async function credsOnlyMissContract(mutate = source => source) {
+  const Sender = memorySender(mutate);
+  let upload;
+  const { upload: actual, frames } = fixture((_type, id, _body) => {
+    setImmediate(() => upload.onAck(id, { ok: false, credsOnly: true, miss: true }));
+    return 'sent';
+  }, Sender);
+  upload = actual;
+  upload.configure({ maxChunkBytes: 3, maxBlobBytes: 100, credsAck: true });
+  const result = await upload.send({ ...frameOf('empty'), cipher: '' });
+  assert.equal(frames.length, 1, 'creds-only 只发一帧');
+  assert.ok(frames[0].id > 0, 'creds-only 要用非零 id：中转只把 id≠0 的回执路由回上传机');
+  assert.deepEqual(
+    result,
+    { ok: false, credsOnly: true, miss: true },
+    '中转说没有这条时要报 miss，上层据此清指纹、下一轮重推正文',
+  );
+  assert.equal(upload.meta, null, '回执落地后不能留着未决账');
+}
+
+test('creds-only 回执：ok 是续期成功，not ok 报 miss 而不是链路错误', async () => {
+  let upload;
+  const { upload: actual, frames } = fixture((_type, id, _body) => {
+    setImmediate(() => upload.onAck(id, { ok: true, credsOnly: true }));
+    return 'sent';
+  });
+  upload = actual;
+  upload.configure({ maxChunkBytes: 3, maxBlobBytes: 100, credsAck: true });
+  assert.deepEqual(await upload.send({ ...frameOf('empty'), cipher: '' }), { ok: true, credsOnly: true });
+  assert.equal(frames.length, 1);
+  assert.ok(frames[0].id > 0);
+  await credsOnlyMissContract();
+});
+
+test('creds-only 关掉时会以关闭错误结束，不让宿主无限等回执', async () => {
+  const { upload } = fixture(() => 'sent');
+  upload.configure({ maxChunkBytes: 3, maxBlobBytes: 100, credsAck: true });
+  const pending = upload.send({ ...frameOf('empty'), cipher: '' });
+  await nextTurn();
+  assert.ok(upload.meta, '等回执期间要有未决账');
+  upload.close('stop');
+  await assert.rejects(pending, /stop/);
+  assert.equal(upload.meta, null);
+});
+
+test('隧道分发：id≠0 的 blobPut 回执真的落到 BlobUpload（creds-only 靠这条路等结果）', async () => {
+  const { RelayTunnel } = require('../lib/relay/tunnel.js');
+  const { createFrameDecoder } = require('../lib/relay/protocol.js');
+  const tunnel = new RelayTunnel({
+    relayUrl: 'wss://relay.example/tunnel', instanceId: 'blob-ack', upstream: 'http://127.0.0.1:1234',
+  });
+  const sent = [];
+  tunnel.ws = { readyState: 1, bufferedAmount: 0, send: (frame) => sent.push(Buffer.from(frame)) };
+  tunnel.blobUpload.configure({ maxChunkBytes: 3, maxBlobBytes: 100, credsAck: true });
+  const pending = tunnel.pushBlob({ scope: 'messages', key: 'session', creds: ['1'.repeat(64)], cipher: '' });
+  assert.equal(sent.length, 1, 'creds-only 要真的发出去');
+  let id = 0;
+  createFrameDecoder((frame) => { id = frame.id })(sent[0]);
+  assert.ok(id > 0, 'creds-only 必须用非零 id：id=0 的回执不进 BlobUpload');
+  tunnel.handleFrame({ type: T.blobPut, id, payload: Buffer.from(JSON.stringify({ ok: false, credsOnly: true, miss: true })) });
+  assert.deepEqual(await pending, { ok: false, credsOnly: true, miss: true });
+  assert.equal(tunnel.blobUpload.meta, null, '回执落地后不留未决账');
+});
+
+test('变异：creds-only miss 被当成成功会被断言拒绝', async () => {
+  await assert.rejects(credsOnlyMissContract(source => replaceMutation(source,
+    'else if (value && value.credsOnly === true) meta.resolve({ ok: false, credsOnly: true, miss: true });',
+    'else if (value && value.credsOnly === true) meta.resolve({ ok: true, credsOnly: true });')),
+  { code: 'ERR_ASSERTION', message: /miss/ });
+});
+
 test('只切解码字节，逐片ack前不发后片，done前不resolve', async () => {
   const { upload, frames } = fixture();
   upload.configure({ maxChunkBytes: 3, maxBlobBytes: 100 });
   let finished = false;
   const promise = upload.send(frameOf('abcdefgh')).then(() => { finished = true; });
+  await nextTurn(); // 等查询回执落地，首片才进 frames
   assert.equal(frames.length, 1);
   const id = frames[0].id;
   assert.ok(id > 0);
@@ -69,14 +155,17 @@ test('错误ack、错误offset和stop拒绝未决，重试用新id', async () =>
   const configure = () => upload.configure({ maxChunkBytes: 3, maxBlobBytes: 100 });
   configure();
   let promise = upload.send(frameOf('abc'));
+  await nextTurn();
   upload.onAck(frames.at(-1).id, { ok: false, nextOffset: 0, done: false, error: 'disk full' });
   await assert.rejects(promise, /disk full/);
   const oldId = frames.at(-1).id;
   promise = upload.send(frameOf('abc'));
+  await nextTurn();
   assert.notEqual(frames.at(-1).id, oldId);
   upload.onAck(frames.at(-1).id, { ok: true, nextOffset: 2, done: true });
   await assert.rejects(promise, /acknowledgement/);
   promise = upload.send(frameOf('abc'));
+  await nextTurn();
   upload.close();
   await assert.rejects(promise, /closed/);
   assert.equal(upload.capability, null);
@@ -190,7 +279,7 @@ test('真实pusher上传未确认不挡镜像，失败仍会再推且成功后�
   }
 });
 
-function blobPusherFixture(sidecar, mutate = source => source) {
+function blobPusherFixture(sidecar, mutate = source => source, options = {}) {
   const source = fs.readFileSync(path.join(__dirname, '../lib/mirror/pusher.cjs'), 'utf8');
   const start = source.indexOf('  let blobRoundRunning = false;');
   const end = source.indexOf('  // 镜像推送的唯一出口', start);
@@ -214,8 +303,10 @@ function blobPusherFixture(sidecar, mutate = source => source) {
     const collectFileBlobSources = undefined, statFileSource = undefined, fileBlobFingerprint = undefined;
     const readFileSource = undefined, buildFileBlobPut = undefined, FILE_MAX_PLAIN_BYTES = undefined;
     const MAX_BLOB_MESSAGE_FRAMES_PER_ROUND = 6, MAX_BLOB_FILE_FRAMES_PER_ROUND = 2, MAX_CREDS_ONLY_BATCH = 32;
+    const MAX_BLOB_RENEWALS_PER_ROUND = 4;
     const pushedMessageBlobs = pushed, pushedFileBlobs = new Map();
     let blobHistoryKey = null, blobCredsKey = null;
+    const blobRenewIntervalMs = () => (deps.renewMs === undefined ? 86400000 : deps.renewMs);
     const blobLogOnce = new Map();
     const noteBlobGaps = () => {}, blobLog = () => {}, blobLogClear = () => {}, errorText = String;
     const deleteRemovedSessionBlobs = async () => {};
@@ -231,7 +322,7 @@ function blobPusherFixture(sidecar, mutate = source => source) {
       },
       idle: () => !blobRoundRunning,
     };
-  `)({ sidecar, pushed });
+  `)({ sidecar, pushed, renewMs: options.renewMs });
 }
 
 async function flushBlobRound() {
@@ -272,6 +363,44 @@ async function stoppedRoundContract(mutate) {
 }
 
 test('pusher独立停止重开后迟到成功不记指纹且旧轮不发后续blob', () => stoppedRoundContract());
+
+/* ── creds-only 回执说 miss：清掉已推指纹，下一轮重推正文 ─────────────── */
+
+async function renewMissContract(mutate = source => source) {
+  const calls = [];
+  const boot = blobPusherFixture({
+    pushBlob: frame => {
+      calls.push(frame);
+      if (frame.cipher === '') return Promise.resolve({ ok: false, miss: true });
+      return Promise.resolve({ ok: true, done: true });
+    },
+  }, mutate, { renewMs: 0 });
+  const stop = boot.cleanup(0);
+  try {
+    boot.schedule({ messages: { first: { items: [] } } }, ['digest']);
+    await flushBlobRound();
+    const bodies = () => calls.filter(frame => frame.cipher !== '');
+    assert.equal(bodies().length, 1, '第一轮先推正文');
+    assert.ok(calls.some(frame => frame.cipher === ''), '续期节拍到了就要发 creds-only');
+    assert.equal(boot.pushed.size, 0, '回过 miss 的条目不认「已经推过」');
+    boot.schedule({ messages: { first: { items: [] } } }, ['digest']);
+    await flushBlobRound();
+    assert.equal(bodies().length, 2, '中转上没有这条时，下一轮要重推正文');
+  } finally {
+    stop();
+    await flushBlobRound();
+  }
+}
+
+test('creds-only 回执说 miss：清掉已推指纹，下一轮重推正文', async () => {
+  await renewMissContract();
+});
+
+test('变异：不认 creds-only 的 miss 会被重推断言拒绝', async () => {
+  await assert.rejects(renewMissContract(source => replaceMutation(source,
+    '\n        if (result && result.ok === false) {', '\n        if (false) {')),
+  { code: 'ERR_ASSERTION', message: /回过 miss 的条目不认|下一轮要重推正文/ });
+});
 
 async function senderDirtyContract(kind, mutate) {
   const Sender = memorySender(mutate);
@@ -338,4 +467,124 @@ test('变异：去掉轮次代次检查会被停止后迟到记账断言拒绝',
   await assert.rejects(stoppedRoundContract(source => replaceMutation(source,
     'const isCurrent = () => !blobStopped && generation === blobGeneration;', 'const isCurrent = () => !blobStopped;')),
   { code: 'ERR_ASSERTION', message: /停止代次的迟到确认不得记指纹/ });
+});
+
+function ackEveryChunk(that) {
+  return (_type, id, body) => {
+    setImmediate(() => that.onAck(id, {
+      ok: true,
+      nextOffset: body.offset + Buffer.from(body.cipher, 'base64url').length,
+      done: body.final,
+    }));
+    return 'sent';
+  };
+}
+
+async function oldRelayContract(mutate = source => source) {
+  const Sender = memorySender(mutate);
+  let upload;
+  const fixtureResult = fixture(undefined, Sender, () => null);
+  upload = fixtureResult.upload;
+  upload.tunnel.trySendJson = (type, id, body) => {
+    if (type === T.blobOffsetQuery) { fixtureResult.queries.push({ type, id, body }); return 'sent'; }
+    fixtureResult.frames.push({ type, id, body });
+    return ackEveryChunk(upload)(type, id, body);
+  };
+  upload.tunnel.queryTimeoutMs = 20;
+  upload.configure({ maxChunkBytes: 3, maxBlobBytes: 100 });
+  const result = await upload.send(frameOf('abcdefgh'));
+  assert.equal(fixtureResult.queries.length, 1, '新上传先查一次 offset');
+  assert.equal(fixtureResult.queries[0].type, T.blobOffsetQuery);
+  assert.deepEqual(fixtureResult.frames.map(frame => frame.body.offset), [0, 3, 6], '老端回退从零开始');
+  assert.equal(result.done, true);
+  assert.equal(Buffer.concat(fixtureResult.frames.map(frame => Buffer.from(frame.body.cipher, 'base64url'))).toString(), 'abcdefgh');
+}
+
+test('老中转不认查询帧：超时后从零开始，整份上传照常完成', () => oldRelayContract());
+
+async function resumeContract(mutate = source => source) {
+  const Sender = memorySender(mutate);
+  let upload;
+  const { upload: actual, frames, queries } = fixture(undefined, Sender,
+    () => ({ query: true, ok: true, id: 42, scope: 'messages', key: 'session', offset: 3, total: 8, done: false }));
+  upload = actual;
+  upload.tunnel.trySendJson = (type, id, body) => {
+    if (type === T.blobOffsetQuery) { queries.push({ type, id, body }); setImmediate(() => upload.onAck(id, { query: true, ok: true, id: 42, scope: 'messages', key: 'session', offset: 3, total: 8, done: false })); return 'sent'; }
+    frames.push({ type, id, body });
+    return ackEveryChunk(upload)(type, id, body);
+  };
+  upload.configure({ maxChunkBytes: 3, maxBlobBytes: 100 });
+  const result = await upload.send(frameOf('abcdefgh'));
+  assert.equal(queries.length, 1);
+  assert.equal(frames[0].id, 42, '复用中转保留的 id');
+  assert.equal(frames[0].body.offset, 3, '必须从该offset续传');
+  assert.equal(frames[0].body.scope, 'messages');
+  assert.equal(frames[0].body.key, 'session');
+  assert.deepEqual(frames.map(frame => frame.body.offset), [3, 6]);
+  assert.equal(Buffer.concat(frames.map(frame => Buffer.from(frame.body.cipher, 'base64url'))).toString(), 'defgh');
+  assert.equal(result.resumed, true);
+}
+
+test('查到服务端进度：复用 id 从该 offset 续发，首片仍带元数据', () => resumeContract());
+
+test('变异：不复用回执 id 会被断言拒绝', async () => {
+  await assert.rejects(resumeContract(source => replaceMutation(source,
+    '{ id: resumeId ?? this.nextId, resolve: null, reject: null }', '{ id: this.nextId, resolve: null, reject: null }')),
+  { code: 'ERR_ASSERTION', message: /复用中转保留的 id/ });
+});
+
+test('变异：丢掉续传起点会被断言拒绝', async () => {
+  await assert.rejects(resumeContract(source => replaceMutation(source,
+    'start = progress.offset;', 'start = 0;')),
+  { code: 'ERR_ASSERTION', message: /必须从该offset续传/ });
+});
+
+test('done 或字段对不上时不误续传，仍从零开始', async () => {
+  const cases = [
+    ['已完成', { query: true, ok: true, id: 42, scope: 'messages', key: 'session', offset: 8, total: 8, done: true }, 3],
+    ['key 不匹配', { query: true, ok: true, id: 42, scope: 'messages', key: 'other', offset: 3, total: 8, done: false }, 3],
+    ['total 不匹配', { query: true, ok: true, id: 42, scope: 'messages', key: 'session', offset: 3, total: 99, done: false }, 3],
+    ['无进度', { query: true, ok: false, error: 'no blob upload in progress' }, 3],
+    ['回执畸形', { ok: true, nextOffset: 3, done: false }, 3],
+  ];
+  for (const [name, reply, expected] of cases) {
+    let upload;
+    const { upload: actual, frames } = fixture(undefined, BlobUpload, () => reply);
+    upload = actual;
+    upload.tunnel.trySendJson = (type, id, body) => {
+      if (type === T.blobOffsetQuery) { setImmediate(() => upload.onAck(id, reply)); return 'sent'; }
+      frames.push({ type, id, body });
+      return ackEveryChunk(upload)(type, id, body);
+    };
+    upload.configure({ maxChunkBytes: 3, maxBlobBytes: 100 });
+    const result = await upload.send(frameOf('abcdefgh'));
+    assert.equal(frames.length, expected, name);
+    if (expected === 3) assert.equal(result.resumed, false, name);
+  }
+});
+
+test('查询帧背压时立即从零开始，不被回执期限拖住', async () => {
+  let upload;
+  const { upload: actual, frames } = fixture(undefined, BlobUpload);
+  upload = actual;
+  const original = upload.tunnel.trySendJson;
+  upload.tunnel.trySendJson = (type, id, body) => {
+    if (type === T.blobOffsetQuery) return 'backpressure';
+    frames.push({ type, id, body });
+    return ackEveryChunk(upload)(type, id, body);
+  };
+  upload.configure({ maxChunkBytes: 3, maxBlobBytes: 100 });
+  await upload.send(frameOf('abcdefgh'));
+  assert.deepEqual(frames.map(frame => frame.body.offset), [0, 3, 6]);
+});
+
+test('关闭时未决查询立即落地，上传以关闭错误结束', async () => {
+  const { upload } = fixture(undefined, BlobUpload, () => null);
+  upload.tunnel.queryTimeoutMs = 5000;
+  upload.configure({ maxChunkBytes: 3, maxBlobBytes: 100 });
+  const promise = upload.send(frameOf('abc'));
+  await nextTurn();
+  upload.close('stop');
+  await assert.rejects(promise, /stop|closed/);
+  assert.equal(upload.query, null);
 });

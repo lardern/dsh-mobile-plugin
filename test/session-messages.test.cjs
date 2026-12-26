@@ -1,3 +1,6 @@
+// 2026-12-26：补增量历史里压缩摘要图片改写的接线守卫。
+// 2026-12-17：补「同一页图后到，第二次派生必须重新折」的接线守卫。
+// 2026-12-16：钉住同路径取过字节后，交付声明的 size/mtime 会重新量。
 'use strict';
 
 /** 历史边界、轮次起止增量、保留回看窗口、子代理和 HTTP 错误的回归。 */
@@ -8,10 +11,16 @@ const http = require('node:http');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+
+// 本文件会真的登记一张本机图片：整个进程指到自己的临时 DSH_HOME，别写进真家目录。
+// 必须在 require 插件模块之前设：local-images.js 加载时就会读持久索引。
+process.env.DSH_HOME = require('node:fs').mkdtempSync(path.join(os.tmpdir(), 'dsh-session-messages-home-'));
+
 const { handleMessages, buildMessagesSnapshot } = require('../lib/mobile/session-snapshot.js');
 const { thinEntryMessages } = require('../lib/mobile/history-derive.js');
 const artifacts = require('../lib/mobile/session-artifacts.js');
 const { withPresentedFileStats, PRESENTED_STAT_BUDGET_MS } = require('../lib/mobile/presented-file-stats.js');
+const { handleSessionFile } = require('../lib/mobile/session-file.js');
 
 const ROUTE = '/api/mobile/v1/session/messages';
 const okValue = (value) => ({ result: { ok: true, value } });
@@ -38,7 +47,9 @@ async function serve({ sessionsHistory, subagentsHistory, cwd, sessionId = 'root
     },
   };
   const server = http.createServer((req, res) => {
-    Promise.resolve(handleMessages(ctx, req, res)).catch((error) => {
+    const route = req.url && req.url.split('?')[0];
+    const handler = route === '/api/mobile/v1/session/file' ? handleSessionFile : handleMessages;
+    Promise.resolve(handler(ctx, req, res)).catch((error) => {
       if (res.headersSent || res.writableEnded) return;
       res.writeHead(500, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: { code: 'internal', message: String(error) } }));
@@ -49,6 +60,7 @@ async function serve({ sessionsHistory, subagentsHistory, cwd, sessionId = 'root
   return {
     calls,
     sessionId,
+    address: () => server.address(),
     url: (query = '') => `http://127.0.0.1:${port}${ROUTE}${query}`,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
@@ -628,9 +640,120 @@ test('同一份投影第二次调用不再 stat（派生缓存 + 补格缓存都
   }
 });
 
+test('同路径取过字节后，交付声明的 size/mtime 会重新量', async (t) => {
+  const sid = 'presented-overwritten';
+  const dir = await workspace(t);
+  const target = path.join(dir, 'a.md');
+  await fs.writeFile(target, 'x', 'utf8');
+  const events = [presented(1, ['a.md']), answer(101, 1)];
+  const host = await serve({ sessionId: sid, cwd: dir, sessionsHistory: async () => okValue({ events, hasMore: false }) });
+  let statCalls = 0;
+  const real = fs.stat;
+  artifacts.__setStatForTests(async (targetPath) => { statCalls += 1; return real(targetPath); });
+  try {
+    const first = await pageOf(host);
+    const firstSize = first.items.flatMap((item) => item.presentedFiles || [])[0]?.size;
+    assert.equal(firstSize, 1, '第一次量到原始大小');
+
+    await fs.writeFile(target, '1234567890', 'utf8');
+    const port = host.address().port;
+    const response = await fetch(`http://127.0.0.1:${port}/api/mobile/v1/session/file`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: sid, path: 'a.md' }),
+    });
+    assert.equal(response.status, 200, `取字节应当成功：${response.status}`);
+    await response.arrayBuffer();
+    const afterFileRead = statCalls;
+
+    const second = await pageOf(host);
+    const secondSize = second.items.flatMap((item) => item.presentedFiles || [])[0]?.size;
+    assert.ok(statCalls > afterFileRead, '同路径取过字节后，下一页必须重新 stat');
+    assert.equal(secondSize, 10, '下一页拿到覆盖后的大小，而不是旧值');
+  } finally {
+    artifacts.__setStatForTests(null);
+    await host.close();
+  }
+});
+
 test('补格是纯函数形态：原数组不被就地改，没声明时原样返回', async () => {
   const ctx = { apiProxy: { sessions: { list: async () => okValue({ items: [{ sessionId: 's1', cwd: null }] }) } } };
   const messages = [{ id: 'a1', role: 'assistant', text: '没有交付声明' }];
   const out = await withPresentedFileStats(ctx, 's1', messages);
   assert.equal(out, messages, '一条声明都没有时不许造新数组');
+});
+
+// 派生缓存的指纹只看事件序号/类型，不把「这次有没有换成图片编号」算进去。第一页在文件
+// 还没就绪时折出字面正文，之后文件在了，同一页必须重新折成编号（否则手机上刷新、重进
+// 都还是一串源码）。这里走真实接线：handleMessages → resolveEventAttachments →
+// deriveMessages → 缓存。
+test('同一页的本机图后到：第二次取历史必须换成编号，不能命中字面正文', async (t) => {
+  const sid = 'late-local-image';
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-late-image-'));
+  t.after(async () => { await fs.rm(dir, { recursive: true, force: true }); });
+  const shot = path.join(dir, 'late.png');
+  const events = [{
+    event: {
+      type: 'assistant/message',
+      seq: 7,
+      time: 1_700_000_000_300,
+      data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: `看图：\n\n![image](${shot})` }] } },
+    },
+  }];
+  const host = await serve({ sessionId: sid, sessionsHistory: async () => okValue({ events, hasMore: false }) });
+  try {
+    const first = await pageOf(host);
+    const firstText = first.items.find((item) => item.role === 'assistant').text;
+    assert.ok(firstText.includes(`![image](${shot})`), firstText);
+
+    // 图落盘（PNG 魔术字节够登记模块认成位图）。
+    await fs.writeFile(shot, Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('body')]));
+    const second = await pageOf(host);
+    const secondText = second.items.find((item) => item.role === 'assistant').text;
+    assert.ok(secondText.includes('dsh-local-image:'), secondText);
+    assert.ok(!secondText.includes(shot), '不能还留着原路径');
+    assert.notEqual(secondText, firstText, '图后到必须重新折，不能一直交回第一次那份');
+    assert.equal(host.calls.length, 2, '两次都是同一份事件，缓存不该替我们省掉第二次解析');
+  } finally {
+    await host.close();
+  }
+});
+
+test('增量历史里的压缩摘要图片也改写，不能把已画对的摘要覆盖回字面路径', async (t) => {
+  const sid = 'compaction-image-incremental';
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-compaction-image-'));
+  t.after(async () => { await fs.rm(dir, { recursive: true, force: true }); });
+  const shot = path.join(dir, 'summary-shot');
+  await fs.writeFile(shot, Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('body')]));
+  const events = [
+    { event: {
+      type: 'compaction/summary',
+      seq: 5,
+      time: 1_700_000_000_400,
+      data: { compactionId: 'c-incremental', summary: [{ type: 'text', text: `摘要 ![图](${shot})` }], shadowedSeqs: [1, 2] },
+    } },
+    { event: {
+      type: 'assistant/message',
+      seq: 6,
+      time: 1_700_000_000_500,
+      data: { message: { role: 'assistant', content: [{ type: 'text', text: '新消息' }] } },
+    } },
+  ];
+  const host = await serve({ sessionId: sid, sessionsHistory: async () => okValue({ events, hasMore: false }) });
+  try {
+    const full = await pageOf(host);
+    const fullRow = full.items.find((item) => item.kind === 'compaction');
+    assert.ok(fullRow && fullRow.summary.includes('dsh-local-image:'), JSON.stringify(fullRow));
+
+    const response = await fetch(host.url(`?sessionId=${sid}&afterSeq=5`));
+    assert.equal(response.status, 200);
+    const incremental = await response.json();
+    const row = incremental.items.find((item) => item.kind === 'compaction');
+    assert.ok(row, '压缩行要随增量下发');
+    assert.equal(row.id, fullRow.id);
+    assert.ok(row.summary.includes('dsh-local-image:'), row.summary);
+    assert.ok(!row.summary.includes(shot), '不能把已画对的摘要覆盖回字面路径');
+  } finally {
+    await host.close();
+  }
 });

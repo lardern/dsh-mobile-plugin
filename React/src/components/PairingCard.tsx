@@ -1,4 +1,8 @@
-// 2026-11-30：放大弹窗左侧加五类勾选，只换当前这张预览码；每次打开回到全选，全不选只提示不取码。
+// 2026-12-24：放大二维码弹窗正文可纵向滚动，窄屏内容超高时底部按钮不再压住二维码。
+// 2026-12-21：刷新二维码时把打开弹窗之后新出现的可用项并回勾选并重取预览，手动取消的项不补回。
+// 2026-12-18：勾选按「这台机器真有哪些入口」生成并禁用空项；服务商与 Cloudflare 各一档；
+//   取码失败不再静默退回全选，刷新保持当前勾选。二维码只带配对入口，P2P / 隧道不进码。
+// 2026-11-30：放大弹窗左侧加勾选，只换当前这张预览码；全不选只提示不取码。
 // 2026-11-27：取码失败时把宿主给的真实原因露出来，不再只显示一句笼统提示。
 // 扫码绑定成功后收起二维码弹窗，收起那一刻不让二维码闪成空白或旧码；放大弹窗左侧放大码、右侧同框摆已绑定设备列表（含解绑与清空历史）。
 /**
@@ -33,11 +37,14 @@ import {
   apiGet,
   PAIRING_QR_KEYS,
   pairingQrUrl,
+  errorText,
+  type AddressBook,
   type PairingInfo,
   type PairingPolicy,
   type PairingQrKey,
   type StatusView,
 } from '../lib/api.ts'
+import { mergeAppearedQrKeys } from '../lib/pairing-include.ts'
 import { usePairingCompletion } from '../lib/usePairingCompletion.ts'
 import { AutoUpdateSection } from './AutoUpdateSection.tsx'
 import { DevicesCard } from './DevicesCard.tsx'
@@ -46,12 +53,14 @@ import { ALIGNED_ROWS, InfoList, InfoRow } from './InfoRow.tsx'
 type Props = {
   status: StatusView
   pairing: PairingInfo | null
+  /** 地址库：决定勾选里哪些项真的可用（空项要禁用）。 */
+  addresses: AddressBook | null
   busy: string
   error: string
   /** 上一次重启 sidecar 的失败原因；成功时是 null。 */
   onRetryPairing: () => void
   /** 「刷新二维码」：作废当前这张码、换一张新的（放大弹窗底部那颗）。 */
-  onRefreshQr: () => void
+  onRefreshQr: () => void | Promise<void>
   /** 两个开关从 Console 右列挪来，紧挨二维码：允许配对、远程控制。 */
   onChangePolicy: (policy: PairingPolicy) => void
   onToggleRemote: (enabled: boolean) => void
@@ -95,18 +104,21 @@ function QrGlyph() {
   )
 }
 
-/** 五类勾选的文案键：与 PAIRING_QR_KEYS 一一对应，顺序就是弹窗左侧那列的顺序。 */
+/** 勾选的文案键：与 PAIRING_QR_KEYS 一一对应，顺序就是弹窗左侧那列的顺序。 */
 const QR_INCLUDE_LABELS: Record<PairingQrKey, string> = {
   relay: 'panel.pairing.qrIncludeRelay',
   lan: 'panel.pairing.qrIncludeLan',
   direct: 'panel.pairing.qrIncludeDirect',
   ipv6: 'panel.pairing.qrIncludeIpv6',
   tcp: 'panel.pairing.qrIncludeTcp',
+  provider: 'panel.pairing.qrIncludeProvider',
+  cloudflare: 'panel.pairing.qrIncludeCloudflare',
 }
 
 export function PairingCard({
   status,
   pairing: parentPairing,
+  addresses,
   busy,
   error,
   onRetryPairing,
@@ -127,12 +139,43 @@ export function PairingCard({
   /**
    * 放大弹窗左侧那列勾选：只决定这一张预览码带什么，不写配置、不作废票据。
    * 上层那张 `parentPairing` 原样留着；勾过之后用单独取回的那张画图，关窗即丢。
+   * 每次打开回到「这台机器当前可用的全部」，不再默认勾一堆空项。
    */
-  const [qrInclude, setQrInclude] = React.useState<PairingQrKey[]>([...PAIRING_QR_KEYS])
+  const [qrInclude, setQrInclude] = React.useState<PairingQrKey[]>([])
+  /**
+   * 「当前勾选」与「打开弹窗那一刻提供了哪些项」各留一份 ref：宿主刷新时会重取地址库，
+   * `availableKeys` 随之变化，渲染后的 effect 与刷新取码都要读最新那份，不能读闭包里的旧集合。
+   */
+  const qrIncludeRef = React.useRef<PairingQrKey[]>([])
+  const qrOfferedRef = React.useRef<PairingQrKey[]>([])
   const [zoomPairing, setZoomPairing] = React.useState<PairingInfo | null>(null)
   const [qrLoading, setQrLoading] = React.useState(false)
+  const [qrPreviewError, setQrPreviewError] = React.useState('')
   const fetchSeq = React.useRef(0)
   const pairing = zoomPairing ?? parentPairing
+  /**
+   * 这台机器此刻真的有哪些配对入口。空项在弹窗里灰掉，别让用户勾一个根本不存在的地址。
+   * 地址库取不到时退回「父码里带没带」，宁可多给一项，也不要因为一次读取失败把可用项锁死。
+   */
+  const available = React.useMemo(() => {
+    const routes = parentPairing?.routes ?? []
+    const lanKnown = addresses !== null
+    // 只认真的在监听：网卡枚举出地址不代表端口在听，写进码里就是一条打不通的地址。
+    const lanUp = status.lan.state === 'listening'
+    const lan = lanUp && (lanKnown
+      ? addresses!.lan.length > 0
+      : Boolean(parentPairing?.lanUrls?.length))
+    return {
+      relay: Boolean(parentPairing?.relayUrl || status.relayUrl),
+      lan,
+      direct: Boolean(addresses?.manual || addresses?.manualIpv4 || parentPairing?.directUrl),
+      ipv6: (addresses?.ipv6?.length ?? parentPairing?.ipv6Candidates?.length ?? 0) > 0,
+      tcp: Boolean(addresses?.manualTcp || parentPairing?.tcpUrl),
+      provider: routes.some((row) => row.name !== 'Cloudflare'),
+      cloudflare: routes.some((row) => row.name === 'Cloudflare'),
+    } satisfies Record<PairingQrKey, boolean>
+  }, [addresses, parentPairing, status.lan.enabled, status.lan.state, status.relayUrl])
+  const availableKeys = PAIRING_QR_KEYS.filter((key) => available[key])
   /**
    * 配对成功那一刻宿主同时换码、写绑定成功时间。面板这边的表现原本是三步：
    * status 里的新码一上来，`qrCurrent` 先变 false —— 弹窗里的二维码被清空；Console 重取
@@ -143,31 +186,77 @@ export function PairingCard({
   const [zoomBaseline, setZoomBaseline] = React.useState<number | undefined>(status.lastPairingAt)
   const openQrZoom = () => {
     setZoomBaseline(status.lastPairingAt)
-    // 勾选不记住：每次打开都回到全选，图也就用上层那张（全选的码逐字一致）。
-    setQrInclude([...PAIRING_QR_KEYS])
+    // 勾选不记住：每次打开都回到当前可用的全部；全可用时图就用上层那张（逐字一致）。
+    const keys = availableKeys.length ? availableKeys : [...PAIRING_QR_KEYS]
+    qrOfferedRef.current = keys
+    qrIncludeRef.current = keys
+    setQrInclude(keys)
     setZoomPairing(null)
+    setQrPreviewError('')
     setQrZoom(true)
+    // 有不可用项时不拿父码凑数：父码可能包含这类地址，图和勾选会对不上。
+    if (keys.length < PAIRING_QR_KEYS.length) loadPreview(keys)
   }
-  const toggleQrInclude = (key: PairingQrKey) => {
-    const next = qrInclude.includes(key)
-      ? qrInclude.filter((item) => item !== key)
-      : PAIRING_QR_KEYS.filter((item) => item === key || qrInclude.includes(item))
-    setQrInclude(next)
-    // 全不选只提示，不取码：宿主那边也会判成「没有可用地址」。
-    if (next.length === 0) return
+  const loadPreview = (keys: PairingQrKey[]) => {
+    // 全选与父码逐字一致，不必再发一发；空集合由调用方挡住，不发请求。
+    if (keys.length === PAIRING_QR_KEYS.length) {
+      setZoomPairing(null)
+      setQrPreviewError('')
+      setQrLoading(false)
+      return
+    }
     // 连点几下时只认最后一拍的回包，别让先发后到的那张盖掉当前勾选。
     const seq = ++fetchSeq.current
+    setZoomPairing(null)
+    setQrPreviewError('')
     setQrLoading(true)
-    apiGet<PairingInfo>(pairingQrUrl(next))
+    apiGet<PairingInfo>(pairingQrUrl(keys))
       .then((info) => { if (seq === fetchSeq.current) setZoomPairing(info) })
-      .catch(() => {
-        // 取码失败就退回全选那张：图与勾选要对得上，不能让扫到的码带着刚去掉的地址。
+      .catch((err) => {
+        // 失败就保留用户当前的勾选、把原因摆出来；不要静默退回全选画一张「看起来对」的码。
         if (seq !== fetchSeq.current) return
         setZoomPairing(null)
-        setQrInclude([...PAIRING_QR_KEYS])
+        setQrPreviewError(errorText(err))
       })
       .finally(() => { if (seq === fetchSeq.current) setQrLoading(false) })
   }
+  const toggleQrInclude = (key: PairingQrKey) => {
+    if (!available[key]) return
+    const next = qrInclude.includes(key)
+      ? qrInclude.filter((item) => item !== key)
+      : PAIRING_QR_KEYS.filter((item) => item === key || qrInclude.includes(item))
+    qrIncludeRef.current = next
+    setQrInclude(next)
+    // 全不选只提示，不取码：宿主那边也会判成「没有可用地址」。
+    if (next.length === 0) return
+    loadPreview(next)
+  }
+  const refreshPreview = async () => {
+    setQrPreviewError('')
+    await onRefreshQr()
+    // 刷新那一拍宿主会重取地址库；地址回包到渲染之间的空档由下面的 effect 兜住，
+    // 两处都读 ref 就不会出现旧集合后到、把新码盖回去。
+    const keys = qrIncludeRef.current
+    if (keys.length === 0) return
+    loadPreview(keys)
+  }
+  /**
+   * 「刷新」不再沿用打开弹窗那一刻的勾选：用户后来才填好的 TCP 直连这类入口，
+   * 打开时不在 offered 里，这里并进勾选并按新集合重取预览。
+   * 手动取消过的项一直在 offered 里，不会被补回来 —— 刷新仍保持用户当前的选择。
+   */
+  React.useEffect(() => {
+    if (!qrZoom) return
+    const next = mergeAppearedQrKeys(qrIncludeRef.current, qrOfferedRef.current, availableKeys)
+    if (next === null) return
+    qrOfferedRef.current = [
+      ...qrOfferedRef.current,
+      ...availableKeys.filter((key) => !qrOfferedRef.current.includes(key)),
+    ]
+    qrIncludeRef.current = next
+    setQrInclude(next)
+    loadPreview(next)
+  }, [availableKeys, qrZoom])
   usePairingCompletion(status.lastPairingAt, () => setQrZoom(false))
   const pairingDone = (status.lastPairingAt ?? 0) > (zoomBaseline ?? 0)
   const qrCurrent = pairing?.pairingCode === status.pairingCode
@@ -206,14 +295,14 @@ export function PairingCard({
           className="relative mx-auto aspect-square w-full max-w-[200px] shrink-0 self-center sm:mx-0 sm:h-[var(--qr-size)] sm:w-[var(--qr-size)] sm:max-w-none sm:self-start"
         >
           {!pairing?.svg || !qrCurrent ? (
-            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-md border border-border-muted bg-background-muted p-3 text-foreground-subtle">
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 overflow-auto rounded-md border border-border-muted bg-background-muted p-3 text-foreground-subtle">
               {remoteOff ? (
                 <span className="px-2 text-center text-xs leading-5">{t('panel.pairing.remoteOffHint')}</span>
               ) : error ? (
                 <>
                   <span className="text-xs">{t('panel.pairing.qrFailed')}</span>
                   {error && error !== t('panel.pairing.qrFailed') ? (
-                    <span className="text-center text-xs">{error}</span>
+                    <span className="break-words text-center text-xs">{error}</span>
                   ) : null}
                   <Button variant="ghost" size="sm" disabled={idle} onClick={onRetryPairing}>
                     {t('panel.console.retryPairing')}
@@ -266,7 +355,12 @@ export function PairingCard({
           <DialogHeader>
             <DialogTitle>{t('panel.pairing.qr')}</DialogTitle>
           </DialogHeader>
-          <DialogBody>
+          <DialogBody className="overflow-y-auto">
+            {status.pairingPolicy !== 'code' ? (
+              <p role="status" className="mb-3 rounded-md border border-error/30 bg-error/5 px-3 py-2 text-xs leading-5 text-error">
+                {t('panel.pairing.policyOffHint')}
+              </p>
+            ) : null}
             {/* 扫码这一刻顺手能看「这台电脑上还连着哪些手机」：码放左边，设备列表放右边；
                 窄屏收成上下两段。列表复用设备卡本身（同一份数据、同一套解绑 / 清空历史），
                 没有设备时它自己不渲染，这里就只剩居中的码。 */}
@@ -279,29 +373,56 @@ export function PairingCard({
                     {qrLoading ? <span aria-hidden="true">…</span> : null}
                   </legend>
                   {PAIRING_QR_KEYS.map((key) => (
-                    <label key={key} className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                    <label
+                      key={key}
+                      className={`flex items-center gap-2 text-xs ${available[key] ? 'cursor-pointer text-foreground' : 'cursor-not-allowed text-foreground-subtle'}`}
+                    >
                       <input
                         type="checkbox"
                         className="size-4 shrink-0 accent-primary"
                         checked={qrInclude.includes(key)}
+                        disabled={!available[key]}
                         onChange={() => toggleQrInclude(key)}
                       />
                       <span>{t(QR_INCLUDE_LABELS[key])}</span>
                     </label>
                   ))}
+                  {PAIRING_QR_KEYS.some((key) => !available[key]) ? (
+                    <p className="text-xs text-foreground-subtle">{t('panel.pairing.qrIncludeEmpty')}</p>
+                  ) : null}
                   {qrInclude.length === 0 ? (
                     <p className="text-xs text-error">{t('panel.pairing.qrIncludeNone')}</p>
                   ) : null}
                 </fieldset>
-                <div className="flex flex-1 items-center justify-center overflow-auto rounded-md bg-white p-2 sm:p-4">
+                <div className="flex flex-1 flex-col items-center justify-center gap-2 overflow-auto rounded-md bg-white p-2 sm:p-4">
                   {qrInclude.length === 0 ? (
                     <p className="text-center text-sm text-foreground-muted">{t('panel.pairing.qrIncludeNone')}</p>
+                  ) : qrLoading ? (
+                    <span className="flex flex-col items-center gap-2 text-foreground-muted">
+                      <Spinner />
+                      <span className="text-xs">{t('panel.pairing.qrGenerating')}</span>
+                    </span>
+                  ) : qrPreviewError ? (
+                    <div className="flex flex-col items-center gap-2 text-center">
+                      <p className="text-xs text-error">{t('panel.pairing.qrPreviewFailed')}</p>
+                      <p className="text-xs text-foreground-muted">{qrPreviewError}</p>
+                      <Button variant="ghost" size="sm" onClick={() => loadPreview(qrInclude)}>
+                        {t('panel.console.retryPairing')}
+                      </Button>
+                    </div>
                   ) : pairing?.svg && qrCurrent ? (
-                    <div
-                      className="aspect-square h-[min(64vh,560px)] w-auto max-w-full [&_svg]:h-full [&_svg]:w-full"
-                      dangerouslySetInnerHTML={{ __html: pairing.svg }}
-                    />
-                  ) : null}
+                    <>
+                      <p className="text-center text-xs text-foreground-muted">
+                        {t('panel.pairing.qrIncludeSummary', { lines: qrInclude.map((key) => t(QR_INCLUDE_LABELS[key])).join(' · ') })}
+                      </p>
+                      <div
+                        className="aspect-square h-[min(64vh,560px)] w-auto max-w-full [&_svg]:h-full [&_svg]:w-full"
+                        dangerouslySetInnerHTML={{ __html: pairing.svg }}
+                      />
+                    </>
+                  ) : (
+                    <Spinner />
+                  )}
                 </div>
               </div>
               <DevicesCard busy={busy} bare />
@@ -311,7 +432,7 @@ export function PairingCard({
             <Button variant="outline" onClick={() => setQrZoom(false)}>
               {t('panel.common.close')}
             </Button>
-            <Button variant="primary" disabled={idle} onClick={() => { setZoomPairing(null); onRefreshQr() }}>
+            <Button variant="primary" disabled={idle || qrLoading} onClick={() => { void refreshPreview() }}>
               {t('panel.pairing.refreshQr')}
             </Button>
           </DialogFooter>

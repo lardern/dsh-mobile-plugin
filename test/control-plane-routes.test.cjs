@@ -1,3 +1,10 @@
+// 2026-12-23：钉住一键搭建/配对卡依赖的九条本机路由对宿主层声明 auth:anonymous，且不该匿名的路由保持 required。
+// 2026-12-17：出码失败按 FRP 是否拿到公网地址给区分文案，钉住中间态提示与拿到地址后的原文案。
+// 2026-12-16：钉住 /api/relay/tailcat 状态口声明 auth:anonymous 且本机可读，变异会转红。
+// 2026-12-15：把 Cloudflare 启停/命名隧道与 Tailcat 开关纳入面板管理口匿名守卫（反馈 3994），变异会转红。
+// 2026-12-13：钉住开发机热重载脚本依赖的三条本机路由声明 auth:anonymous，免得宿主登录网关又把脚本挡回去。
+// 2026-12-13：钉住面板五条路由（含远程电脑页）声明 auth:anonymous，免得宿主登录网关把管理入口挡成 401。
+// 2026-12-15：钉住 ZeroNews 六条与配对/设备/P2P/故障/配置这些面板管理口也声明匿名，本机守卫仍是 localOnly。
 // 2026-12-07：钉住每次装载都补登记冷静期排除项——市场/手工装的版本也要把本体和平台包写进白名单。
 // 2026-11-30：桌面 config 收 ipVersionPolicy，三档枚举拒非法值，status 回显已存值。
 // 2026-11-27：二维码回归一次性门票——隧道段只在唯一通路进码、点对点只带身份，并守住最坏载荷仍能出码。
@@ -48,6 +55,81 @@ const NO_LOCAL_ONLY = new Map([
   ['/api/relay/internal/rotate-pairing', '旁路子进程配对成功后换码换票据的唯一通道：状态文件只有主进程能写，身份靠 sidecarToken'],
   ['/api/relay/internal/pairing', '旁车子进程解手机配对请求前，向主进程现取当前配对码 / 票据 / 实例号的内部通道；身份靠 sidecarToken，没有本机 socket'],
 ]);
+
+/**
+ * 开发机热重载脚本（`scripts/reload-dev.mjs`）靠裸 HTTP 访问的本机路由：探端口、读重载状态、
+ * 触发重载。它们仍然过 localOnly，本机守卫没变；这里只是钉住它们对宿主层声明匿名 ——
+ * 新版宿主把未声明 auth 的路由按 required 处理，脚本没有桌面会话会被网关层 401 拦掉，
+ * 表现成「热重载永远报旧外壳、逼人重启」（与反馈 #39 同一类）。
+ */
+const RELOAD_DEV_LOCAL_ROUTES = [
+  '/api/relay/status',
+  '/api/relay/update/status',
+  '/api/relay/reload-implementation',
+];
+
+/** 面板五条路由：本机管理入口，含远程电脑独立页。本机守卫仍是 localOnly，这里只钉住宿主层的匿名声明。 */
+const PANEL_ROUTES = [
+  '/api/relay/panel',
+  '/api/relay/panel/setup',
+  '/api/relay/panel/settings',
+  '/api/relay/panel/console',
+  '/api/relay/panel/remote',
+];
+
+/** 页面要调的管理口：宿主 0.3 未声明 auth 会按 required 挡成 401，本机守卫仍是 localOnly。 */
+const BROWSER_MANAGEMENT_ROUTES = [
+  '/api/relay/zeronews/connect',
+  '/api/relay/zeronews/prepare',
+  '/api/relay/zeronews/disconnect',
+  '/api/relay/zeronews/purge',
+  '/api/relay/zeronews/endpoints',
+  '/api/relay/zeronews/account',
+  '/api/relay/p2p',
+  '/api/relay/p2p/enabled',
+  '/api/relay/faults',
+  '/api/relay/pairing',
+  '/api/relay/devices',
+  '/api/relay/config',
+  '/api/relay/toggle',
+  '/api/cloudflare/start',
+  '/api/cloudflare/stop',
+  '/api/cloudflare/named/configure',
+  '/api/cloudflare/named/start',
+  '/api/cloudflare/named/disconnect',
+  '/api/cloudflare/named/remove',
+  // 状态口也走匿名：浏览器无登录 Cookie 读面板时靠它显示 Tailcat 那一格，漏声明就被宿主挡 401。
+  '/api/relay/tailcat',
+  '/api/relay/tailcat/enabled',
+  '/api/relay/tailcat/revoke',
+];
+
+/**
+ * 一键搭建与配对卡依赖的本机路由：地址候选 / 探测 / 流速 / 配对自检 / 重出码 / 回环与连接自检。
+ * 浏览器没有宿主登录 Cookie 时这些请求会被网关挡成 401，配对卡停在「还没取到二维码」转圈
+ * （反馈 6678:20045）。这里只钉住宿主层的匿名声明，本机守卫仍是 localOnly。
+ */
+const ONE_CLICK_SETUP_LOCAL_ROUTES = [
+  '/api/relay/addresses',
+  '/api/relay/public-ip',
+  '/api/relay/probe-relays',
+  '/api/relay/probe-direct',
+  '/api/relay/traffic',
+  '/api/relay/pairing-check',
+  '/api/relay/regenerate',
+  '/api/relay/loopback',
+  '/api/relay/selfcheck',
+];
+
+/** 桌面客户端通道与更新/重启类本机运维口：不该无宿主 Cookie 也能调，保持默认 required。 */
+const REQUIRED_LOCAL_ROUTES = [
+  '/api/relay/read-receipt',
+  '/api/relay/client-half',
+  '/api/relay/desktop-read',
+  '/api/relay/update/apply',
+  '/api/relay/update/ota/apply',
+  '/api/relay/restart-sidecar',
+];
 
 /** 不随网页管理窗口关闭的控制面通道：必须逐条说明用途。 */
 const NO_WEB_ACCESS = new Map([
@@ -179,6 +261,108 @@ test('不挂 localOnly 的内部路由对宿主层声明匿名，身份仍靠 si
     const slice = byPath.get(route);
     assert.ok(slice, `${route} 找不到`);
     assert.match(slice, /auth:\s*'anonymous'/, `${route} 必须对宿主层声明 auth: 'anonymous'`);
+  }
+});
+
+test('热重载脚本的本机路由对宿主层声明匿名，本机守卫仍是 localOnly', () => {
+  const source = fs.readFileSync(CONTROL_PLANE, 'utf8');
+  const byPath = new Map(registrations(source).map((r) => [r.path, r.handler]));
+  for (const route of RELOAD_DEV_LOCAL_ROUTES) {
+    const slice = byPath.get(route);
+    assert.ok(slice, `${route} 找不到`);
+    assert.match(slice, /localOnly\(/, `${route} 必须保留 localOnly 本机守卫`);
+    assert.match(slice, /auth:\s*'anonymous'/, `${route} 必须对宿主层声明 auth: 'anonymous'，否则热重载脚本被登录网关拦掉`);
+  }
+});
+
+test('面板五条路由对宿主层声明匿名，本机守卫仍是 localOnly', () => {
+  // 新版宿主把未声明 auth 的路由按 required 处理。面板页没有桌面会话（浏览器直接打开、
+  // 桌面壳自定义协议打开都会中招），不声明匿名就被网关层 401 拦掉，页面表现为打不开。
+  const source = fs.readFileSync(CONTROL_PLANE, 'utf8');
+  const byPath = new Map(registrations(source).map((r) => [r.path, r.handler]));
+  for (const route of PANEL_ROUTES) {
+    const slice = byPath.get(route);
+    assert.ok(slice, `${route} 找不到`);
+    assert.match(slice, /localOnly\(/, `${route} 必须保留 localOnly 本机守卫`);
+    assert.match(slice, /auth:\s*'anonymous'/, `${route} 必须对宿主层声明 auth: 'anonymous'，否则浏览器被登录网关挡回 401、页面打不开`);
+  }
+});
+
+function browserManagementContract(source) {
+  const byPath = new Map(registrations(source).map((r) => [r.path, r.handler]));
+  for (const route of BROWSER_MANAGEMENT_ROUTES) {
+    const slice = byPath.get(route);
+    assert.ok(slice, `${route} 找不到`);
+    assert.match(slice, /localOnly\(/, `${route} 必须保留 localOnly 本机守卫`);
+    assert.match(slice, /auth:\s*'anonymous'/, `${route} 必须对宿主层声明 auth: 'anonymous'，否则浏览器被登录网关挡回 401`);
+  }
+}
+
+test('面板管理口（ZeroNews 六条 + 配对/设备/P2P/故障/配置 + Cloudflare 启停与命名隧道 + Tailcat 状态口与开关）匿名 + localOnly', () => {
+  browserManagementContract(fs.readFileSync(CONTROL_PLANE, 'utf8'));
+});
+
+function oneClickSetupContract(source) {
+  const byPath = new Map(registrations(source).map((r) => [r.path, r.handler]));
+  for (const route of ONE_CLICK_SETUP_LOCAL_ROUTES) {
+    const slice = byPath.get(route);
+    assert.ok(slice, `${route} 找不到`);
+    assert.match(slice, /localOnly\(/, `${route} 必须保留 localOnly 本机守卫`);
+    assert.match(slice, /auth:\s*'anonymous'/, `${route} 必须对宿主层声明 auth: 'anonymous'，否则面板刷新/自检/重出码被登录网关挡回 401`);
+  }
+}
+
+test('一键搭建与配对卡依赖的九条本机路由匿名 + localOnly', () => {
+  oneClickSetupContract(fs.readFileSync(CONTROL_PLANE, 'utf8'));
+});
+
+test('不该匿名的本机路由仍保持默认 required + localOnly', () => {
+  const byPath = new Map(registrations(fs.readFileSync(CONTROL_PLANE, 'utf8')).map((r) => [r.path, r.handler]));
+  for (const route of REQUIRED_LOCAL_ROUTES) {
+    const slice = byPath.get(route);
+    assert.ok(slice, `${route} 找不到`);
+    assert.match(slice, /localOnly\(/, `${route} 必须保留 localOnly 本机守卫`);
+    assert.doesNotMatch(slice, /auth:\s*'anonymous'/, `${route} 不该声明匿名`);
+  }
+});
+
+test('变异：面板管理口退回 required 会被契约拒绝', () => {
+  const source = fs.readFileSync(CONTROL_PLANE, 'utf8');
+  const mutated = BROWSER_MANAGEMENT_ROUTES.reduce((text, route) => text.replace(
+    `path: '${route}', auth: 'anonymous',`, `path: '${route}',`,
+  ), source);
+  assert.throws(() => browserManagementContract(mutated), assert.AssertionError);
+});
+
+test('变异：一键搭建九条退回 required 会被契约拒绝', () => {
+  const source = fs.readFileSync(CONTROL_PLANE, 'utf8');
+  const mutated = ONE_CLICK_SETUP_LOCAL_ROUTES.reduce((text, route) => text.replace(
+    `path: '${route}', auth: 'anonymous',`, `path: '${route}',`,
+  ), source);
+  assert.throws(() => oneClickSetupContract(mutated), assert.AssertionError);
+});
+
+test('/api/relay/tailcat 状态口本机可读，转发来的仍被 localOnly 挡掉', async () => {
+  // 匿名只放宿主登录网关；本机守卫不能跟着松。浏览器读面板要能拿到快照，
+  // 经中转 / 局域网 / 隧道代理转发来的请求一律 403。
+  const table = controlRoutes({
+    state: { instanceId: 'i1' },
+    localOnly: routing.localOnly,
+    trustedLocalUi: routing.trustedLocalUi,
+    tailcat: { status: () => ({ available: true, enabled: true }), allowedClients: () => ['nodekey:aa'] },
+  });
+  const handler = table.get('/api/relay/tailcat');
+  assert.ok(handler, '状态口必须注册上来');
+  const local = networkResponse();
+  await handler(networkRequest('/api/relay/tailcat', '127.0.0.1', '127.0.0.1:19387'), local);
+  assert.equal(local.status, 200);
+  assert.deepEqual(local.body, {
+    ok: true, status: { available: true, enabled: true }, allowedClients: ['nodekey:aa'],
+  });
+  for (const via of ['relay', 'lan', 'tunnel']) {
+    const proxied = networkResponse();
+    await handler(networkRequest('/api/relay/tailcat', '127.0.0.1', '127.0.0.1:19387', { headers: { 'x-dsh-via': via } }), proxied);
+    assert.equal(proxied.status, 403, `经 ${via} 转发的状态口请求必须被挡`);
   }
 });
 
@@ -366,6 +550,34 @@ test('行为：手填的 IPv6 直连地址写得进、读得回，空串能清�
   assert.equal(state.manualIpv6Url, '', '空串 = 清掉这一条');
 });
 
+test('行为：面板保存的直连地址同样拦裸 IP，带 http(s):// 才写进去', async () => {
+  // 与手机保存路径共用 `addressSlotProblem`：两路都必须拒，不能面板放过、手机拦下。
+  const state = { manualLanUrl: '', manualIpv4Url: '', manualIpv6Url: '' };
+  const calls = [];
+  const table = controlRoutes({ state, settingsCalls: calls });
+  const handler = table.get('/api/relay/config');
+
+  const rejected = {};
+  await handler({ method: 'POST', body: { manualLanUrl: '100.120.249.95:51887' } }, rejected);
+  assert.equal(rejected.status, 400);
+  assert.equal(rejected.body.ok, false);
+  assert.match(rejected.body.error.message, /http:\/\/100\.120\.249\.95:51887/, '拒绝文案要带一个正确写法示例');
+  assert.equal(state.manualLanUrl, '');
+  assert.equal(calls.length, 0, '被拒的这一发不许落盘');
+
+  const accepted = {};
+  await handler({ method: 'POST', body: { manualLanUrl: ' https://home.example.com:8443/ ' } }, accepted);
+  assert.equal(accepted.status, 200);
+  assert.equal(state.manualLanUrl, 'https://home.example.com:8443');
+
+  // 只拦直连那一格：IPv4 / IPv6 两格裸写照旧存得进去。
+  const others = {};
+  await handler({ method: 'POST', body: { manualIpv4Url: '1.2.3.4:51887', manualIpv6Url: '240e::1' } }, others);
+  assert.equal(others.status, 200);
+  assert.equal(state.manualIpv4Url, '1.2.3.4:51887');
+  assert.equal(state.manualIpv6Url, '240e::1');
+});
+
 test('行为：手填的 IPv6 地址坏形状不写进去，也不连累同一发里的其余字段', async () => {
   // 控制面这一条的老口径是逐字段忽略（与移动端「整次拒绝」不同），保持原样；
   // 关键是坏形状**绝不能**写进 settings —— 那会让下一次产候选读到一个不是字符串的值。
@@ -513,10 +725,51 @@ test('行为：只配一家服务商线路时能出码，一条都没有时如�
   assert.equal(bare.status, 409, '空配置不再靠内置兜底出码');
 });
 
+test('行为：只等 FRP 地址时出码失败给出专门提示，地址已回来则保留原文案', async () => {
+  // 全新用户配了 FRP、frpc 首次还在下载 / 连接：配置在、启用标记在，但 frpUrl 还没写回。
+  // 这时一句笼统的「没地址」会让人以为配错了，要说清是还在等 FRP 的公网地址。
+  const state = {
+    enabled: true, instanceId: 'i1', pairingCode: '123456', pairingTicket: 't'.repeat(43),
+    relayUrl: '', relayUrls: [], lanEnabled: false, lanPort: 0,
+  };
+  const frpConfigPresent = {
+    status: () => ({ configPresent: true, enabled: true, remoteAddress: '' }),
+  };
+  const table = controlRoutes({ state, frp: frpConfigPresent });
+  const res = {};
+  await table.get('/api/relay/pairing')({ method: 'GET', url: '/api/relay/pairing' }, res);
+  assert.equal(res.status, 409, '还没拿到地址时不出码');
+  assert.match(res.body.error, /FRP/, '要指向 FRP，别让人以为是别的线路配错');
+  assert.match(res.body.error, /公网地址|下载|连接/, '要说清是在等地址，给出下一步动作');
+
+  // 地址写回后 FRP 就是码里的一条线路，该正常出码 —— 这正是「等地址就绪」的意义。
+  const gotAddress = {
+    status: () => ({ configPresent: true, enabled: true, remoteAddress: '1.2.3.4:51887' }),
+  };
+  const withAddress = controlRoutes({ state: { ...state, frpUrl: '1.2.3.4:51887' }, frp: gotAddress });
+  const addr = {};
+  await withAddress.get('/api/relay/pairing')({ method: 'GET', url: '/api/relay/pairing' }, addr);
+  assert.equal(addr.status, 200, 'frpUrl 写回后就是一条线路，能正常出码', JSON.stringify(addr.body));
+  assert.match(addr.body.svg, /<svg/, '拿到地址后要给真正的二维码');
+
+  // FRP 没导入配置（空机器）时，不因为装了 runner 就硬塞 FRP 提示。
+  const noConfig = { status: () => ({ configPresent: false, enabled: false, remoteAddress: '' }) };
+  const empty = controlRoutes({ state, frp: noConfig });
+  const bare = {};
+  await empty.get('/api/relay/pairing')({ method: 'GET', url: '/api/relay/pairing' }, bare);
+  assert.equal(bare.status, 409);
+  assert.doesNotMatch(bare.body.error, /FRP/, '没配 FRP 就别提 FRP');
+});
+
 /** 使用真实来源守卫，验证局域网网页访问而不是绕过校验的路由假体。 */
 function networkRequest(url, remoteAddress, host, { method = 'GET', headers = {}, body } = {}) {
+  // 需求变更（2026-12-17）：控制面写操作要求 content-type 以 application/json 开头，
+  // 挡住任意网页 no-cors 盲发 JSON。这里给走 localOnly 的写请求补上合规头，
+  // 测来源判据的用例不必再各自声明；method 守卫在 content-type 之前判，405 用例不受影响。
+  const write = !['GET', 'HEAD'].includes(String(method).toUpperCase());
   return { url, method, socket: { remoteAddress }, body,
-    headers: { host, origin: `http://${host}`, 'sec-fetch-site': 'same-origin', ...headers } };
+    headers: { host, origin: `http://${host}`, 'sec-fetch-site': 'same-origin',
+      ...(write ? { 'content-type': 'application/json' } : {}), ...headers } };
 }
 function networkResponse() {
   return { status: 0, body: null,
@@ -636,8 +889,11 @@ test('网页管理访问窗口只保护管理面板路由，例外路由逐条�
   const source = fs.readFileSync(CONTROL_PLANE, 'utf8');
   // 控制面除了 `/api/relay/*`，还有 `/api/cloudflare/*` 这组兜底隧道启停；两者都按同一套
   // 网页访问窗口保护，盘点时一起纳入，别让新前缀成了漏网的例外。
+  // 需求变更（2026-12-17）：一键搭建加了短地址入口 `/setup-network` 与 `/network`，它们同样吐
+  // 面板页、同样受网页访问窗口保护（已在 WEB_ACCESS_ROUTES 里），盘点范围要一并纳入。
+  const SHORT_PANEL_ROUTES = ['/setup-network', '/network'];
   const routes = registrations(source).map((route) => route.path)
-    .filter((route) => route.startsWith('/api/relay/') || route.startsWith('/api/cloudflare/'));
+    .filter((route) => route.startsWith('/api/relay/') || route.startsWith('/api/cloudflare/') || SHORT_PANEL_ROUTES.includes(route));
   for (const route of routes) {
     assert.ok(
       WEB_ACCESS_ROUTES.has(route) || NO_WEB_ACCESS.has(route),
@@ -809,6 +1065,35 @@ test('单台吊销响应保留数字closed', async () => {
   assert.equal(typeof res.body.closed, 'number');
 });
 
+test('单台吊销回包后按那台的 deviceId 撤总控推送登记', async (t) => {
+  const core = require('../lib/relay/core.js');
+  // 落盘状态里有总控入口与这台实例的写令牌：撤销这一发读的就是它们（与移动端那条吊销
+  // 同一份收尾，见 `mobile/paired-devices.js` 的 `revokePushedNotifications`）。
+  t.mock.method(core, 'loadState', () => ({
+    instanceId: 'push-instance', controlUrl: 'https://control.push.test/findme', controlToken: 'write-1',
+  }));
+  const posts = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    posts.push({ url, ...init, payload: JSON.parse(init.body) });
+    return { ok: true };
+  });
+  t.mock.method(console, 'warn', () => {});
+  const store = { revokeDevice: () => 1, listDevices: () => [], listDevicesWithHistory: () => ({ devices: [], history: [] }) };
+  const table = controlRoutes({ state: { instanceId: 'push-instance' }, credentials: store });
+
+  const res = {};
+  await table.get('/api/relay/devices/revoke')({ method: 'POST', body: { deviceId: 'phone-1' }, headers: {} }, res);
+  assert.equal(res.body.ok, true);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(posts.length, 1, '吊销落地后要撤这台手机在总控的登记');
+  assert.equal(posts[0].url, 'https://control.push.test/findme/push/token/delete', '撤的是总控的推送令牌删除口');
+  assert.equal(posts[0].method, 'POST');
+  assert.equal(posts[0].headers.authorization, 'Bearer write-1', '撤销只认写令牌');
+  assert.equal(posts[0].headers['x-dsh-instance'], 'push-instance');
+  assert.deepEqual(posts[0].payload, { deviceId: 'phone-1' });
+});
+
 function networkRoutesModule(mutate = source => source, globals = {}) {
   const module = { exports: {} };
   vm.runInNewContext(mutate(fs.readFileSync(CONTROL_PLANE, 'utf8')), {
@@ -818,7 +1103,7 @@ function networkRoutesModule(mutate = source => source, globals = {}) {
   return module.exports.registerControlPlaneRoutes;
 }
 
-async function pairingWindowContract(mutate, change, phase = 'window') {
+async function pairingWindowContract(mutate, change, phase = 'render') {
   const core = require('../lib/relay/core.js');
   const e2ee = require('../lib/shared/e2ee.js');
   const { openSealedPairRequest } = require('../lib/shared/e2ee-pair.js');
@@ -841,8 +1126,7 @@ async function pairingWindowContract(mutate, change, phase = 'window') {
     } };
     return nativeRequire(id);
   } });
-  const table = controlRoutes({ state, registerRoutes,
-    tailcat: { async openPairingWindow() { if (phase === 'window') await pause(); return null; } } });
+  const table = controlRoutes({ state, registerRoutes });
   const res = {};
   const request = table.get('/api/relay/pairing')({ method: 'GET', url: '/api/relay/pairing' }, res);
   await waiting;
@@ -881,17 +1165,14 @@ async function pairingWindowContract(mutate, change, phase = 'window') {
   assert.equal(open(invite.instanceId, Buffer.alloc(32, 4).toString('base64url')).ok, false, '错误票据仍须被拒绝');
 }
 
-test('二维码等待隧道窗口期间换码、配对成功或换身份，取完成后的当前票据', async () => {
+test('二维码渲染期间换码、配对成功或换身份，取完成后的当前票据', async () => {
   for (const change of ['regenerate', 'paired', 'identity']) await pairingWindowContract(undefined, change);
 });
-test('等待隧道窗口或二维码渲染时停用，不返回二维码；渲染中轮换票据和身份要求重新获取', async () => {
+test('二维码渲染时停用，不返回二维码；渲染中轮换票据和身份要求重新获取', async () => {
   await pairingWindowContract(undefined, 'disabled');
   for (const change of ['regenerate', 'paired', 'identity', 'disabled']) await pairingWindowContract(undefined, change, 'render');
 });
 test('变异：提前捕获票据或省略渲染完成复核，会被二维码验票流程拒绝', async () => {
-  const snapshot = '    const source = previewUrl ? { ...state, relayUrl: previewUrl, relayUrls: [previewUrl] } : state\n    const { payload } = pairingPayload(source, lanPortInUse())\n';
-  await assert.rejects(pairingWindowContract(source => source.replace(snapshot, '')
-    .replace('    const tailcat = deps.tailcat', `${snapshot}    const tailcat = deps.tailcat`), 'regenerate'), assert.AssertionError);
   const currentCheck = "!state.enabled || payload.instanceId !== state.instanceId || payload.code !== state.pairingCode || payload.ticket !== (state.pairingTicket || '')";
   for (const change of ['regenerate', 'identity', 'disabled']) {
     await assert.rejects(pairingWindowContract(source => source.replace(currentCheck, 'false'), change, 'render'), assert.AssertionError);
@@ -1283,11 +1564,12 @@ test('控制面不再把「局域网能绑」当成公网落点可用', () => {
   assert.match(handler.handler, /canListen\(port, '0\.0\.0\.0'\)/, '端口探针仍只回答局域网能不能绑，语义不许改');
 });
 
-test('出码只带一次性门票：隧道段只在唯一通路时进码，点对点不再带候选清单', async () => {
+test('出码只带配对入口：隧道与点对点不进码，没有入口时不出码', async () => {
   const base = { enabled: true, instanceId: 'i1', pairingCode: '123456',
     pairingTicket: Buffer.alloc(32, 1).toString('base64url'),
     relayUrl: 'https://relay.example.com', name: 'host', lanEnabled: false, lanPort: 18787 };
   let invite;
+  let opened = 0;
   const registerRoutes = networkRoutesModule(source => source, { require(id) {
     if (id === 'qrcode') return { async toString(text) {
       invite = JSON.parse(new URL(text).searchParams.get('data'))
@@ -1297,25 +1579,25 @@ test('出码只带一次性门票：隧道段只在唯一通路时进码，点�
   } })
   const window = { address: 'tcp'.repeat(40), port: 48942, key: 'nodekey:' + 'a'.repeat(64),
     proof: 'b'.repeat(128), expiresAt: Date.now() + 120000 };
-  const tailcat = { async openPairingWindow() { return window } };
+  const tailcat = { async openPairingWindow() { opened += 1; return window } };
   const p2p = { exchange: () => ({ ok: true, publicKey: 'PUBKEY', port: 48950,
     candidates: ['192.168.1.2:1234', '[240e::1]:1234'], localCandidates: ['10.0.0.1:1234'] }) };
   const table = controlRoutes({ state: { ...base }, registerRoutes, tailcat, p2p });
   const res = {};
   await table.get('/api/relay/pairing')({ method: 'GET', url: '/api/relay/pairing' }, res);
   assert.equal(res.status, 200, JSON.stringify(res.body));
-  assert.equal(invite.tailcat, undefined, '中转已经能配对，隧道那一段不该再重复进码');
-  assert.equal(invite.p2p.peerKey, 'PUBKEY', '点对点身份照旧带出去');
-  assert.equal(invite.p2p.candidates, undefined, '打洞候选由会合接口回给手机，不写进二维码');
-  assert.equal(invite.p2p.localCandidates, undefined, '本机候选同样不重复投递');
+  assert.equal(invite.tailcat, undefined, '隧道是配对后的数据通道，不进配对码');
+  assert.equal(invite.p2p, undefined, '点对点身份由会合接口下发，不进配对码');
+  assert.equal(opened, 0, '出码不该再顺带开一次两分钟的隧道窗口');
 
-  // 一条别的路都没有时，隧道就是唯一入口：这时必须留在码里，否则新机根本连不上。
-  const sole = controlRoutes({ state: { ...base, relayUrl: '', relayUrls: [] }, registerRoutes, tailcat });
+  // 一条配对入口都没有时，隧道 / 点对点都不算地址：不出码，别让手机扫一张注定失败的码。
+  // lanPort 置 0 关掉这台测试机自己的 IPv6 候选，才能稳定复现「一条配对入口都没有」。
+  const sole = controlRoutes({ state: { ...base, relayUrl: '', relayUrls: [], lanPort: 0 }, registerRoutes, tailcat, p2p });
   invite = undefined;
   const onlyRes = {};
   await sole.get('/api/relay/pairing')({ method: 'GET', url: '/api/relay/pairing' }, onlyRes);
-  assert.equal(onlyRes.status, 200, JSON.stringify(onlyRes.body));
-  assert.equal(invite.tailcat.address, window.address, '没有别的路时隧道必须进码');
+  assert.equal(onlyRes.status, 409, JSON.stringify(onlyRes.body));
+  assert.equal(invite, undefined, '出不了码就不该生成二维码文本');
 });
 
 test('最坏载荷下仍能出码：二维码不会被重复投递的地址撑爆', async () => {

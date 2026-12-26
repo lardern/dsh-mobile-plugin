@@ -1,3 +1,4 @@
+// 本次改动：装配层解构名必须真被目标模块导出——语音流断开错名解构（反馈 5723:17256）钉在装配守卫里。
 // 装配层边界：实现不许搬回 apply()，行数上限只作兜底（2026-11-23 随 FRP 独立线路抬到 496）。
 // 公用中转正式退役：配置写入点的三连调用撤掉，行数上限按 impl.js 实际收口。
 'use strict';
@@ -107,7 +108,14 @@ test('装配层回到一个可读的行数区间（兜底判据）', () => {
   // relay/loopback-auto-wiring.cjs，装配层没有搬回实现，上限随接线声明抬到 557。
   // 2026-12-04 +4：frpc 本机路径取值器的 require 与注入、断链撤回出口的挂载与解绑；实现都在
   // frpc/provision.cjs 与 frpc/runner.cjs，装配层没有搬回实现，上限随接线声明抬到 561。
-  assert.ok(lines <= 561, `lib/impl.js 回到 ${lines} 代码行了；超过 561 说明实现又被搬回装配层`);
+  // 2026-12-15 +2：接进上游六项（真实操作日志与译文显示的 require / 挂接），鉴权记录复用后少两行；
+  // 实现分别在 mobile/real-activity.cjs 与 mobile/agy-translation.cjs，装配层只多了挂接线，上限抬到 563。
+  // 2026-12-17 +27：恢复离线推送的最小接线（两个 require、总控令牌客户端的 adopt / setProviders /
+  // 本地兜底挂载、推送出口实例化与晚绑定壳、给镜像调度器一格、心跳 getControl 一格）。令牌协议与
+  // 退避在 relay/control-token.js、推送帧与去重在 mobile/push-notify.js，装配层没有搬回实现。
+  // 2026-12-26 +2：/push/status 只读状态入口的接线（一个 require 与一行 getPushStatus 转交）；
+  // 实现全在 mobile/push-status.js，装配层只多了挂接线，上限随接线声明抬到 588。
+  assert.ok(lines <= 588, `lib/impl.js 回到 ${lines} 代码行了；超过 588 说明实现又被搬回装配层`);
 });
 
 test('sidecar 生命周期与镜像推送的实现没有回到装配层', () => {
@@ -118,6 +126,63 @@ test('sidecar 生命周期与镜像推送的实现没有回到装配层', () => 
       `${name} 出现在 lib/impl.js 里，它住在 ${path.relative(LIB, home)}`,
     );
   }
+});
+
+/**
+ * `impl.js` 里每条 `const { a, b } = require('./x')` 的解构名，必须真的在目标模块的导出面上。
+ *
+ * 装配层是唯一「按名字取实现」的地方：名字对不上时 require 不报错，拿到的是 undefined，
+ * 直到那条路径真正跑到才炸。语音流断开就是这么丢的——吊销已经落地，收流那一步
+ * TypeError，手机看到的是 500（反馈 5723:17256）。
+ */
+function destructuredRequires(source) {
+  const entries = [];
+  for (const match of source.matchAll(/const\s*\{([^}]+)\}\s*=\s*require\(['"](\.[^'"]+)['"]\)/g)) {
+    for (const raw of match[1].split(',')) {
+      const name = raw.split(':')[0].trim();
+      if (!name) continue;
+      entries.push({ name, spec: match[2], target: path.resolve(path.dirname(INDEX), match[2]) });
+    }
+  }
+  return entries;
+}
+
+/** 解构名在目标模块的导出面上吗（只认自己的导出，不认原型链）。 */
+function exportedBy(entry) {
+  const mod = require(entry.target);
+  return Boolean(mod) && Object.prototype.hasOwnProperty.call(mod, entry.name);
+}
+
+test('装配层解构的每个名字都被目标模块导出', () => {
+  const entries = destructuredRequires(read(INDEX));
+  assert.ok(entries.length >= 60, `只解析到 ${entries.length} 条解构，正则可能失效了`);
+  const missing = entries.filter((entry) => !exportedBy(entry));
+  assert.deepEqual(
+    missing.map((entry) => `${entry.name} ← ${entry.spec}`),
+    [],
+    'lib/impl.js 解构了目标模块没导出的名字：装配层拿到的是 undefined，跑到那条路径才炸',
+  );
+  // 语音流断开只住 voice 网关；移动端路由表不再转手导出（同一条路径两个名字迟早漂移）。
+  const voice = require(path.join(LIB, 'mobile', 'voice', 'routes.js'));
+  const mobileApi = require(path.join(LIB, 'routes', 'mobile-api.js'));
+  assert.equal(typeof voice.dropVoiceDeviceStreams, 'function', '语音流断开应由 voice/routes.js 导出');
+  assert.ok(
+    !Object.prototype.hasOwnProperty.call(mobileApi, 'dropVoiceDeviceStreams'),
+    'mobile-api.js 不该再转手导出语音流断开：装配层直接从 voice/routes.js 取',
+  );
+});
+
+test('变异：把语音流断开解构回移动端路由表会被导出面守卫拒绝', () => {
+  const src = read(INDEX);
+  const mutated = src
+    .replace(
+      "const { registerMobileRoutes } = require('./routes/mobile-api.js')",
+      "const { registerMobileRoutes, dropVoiceDeviceStreams } = require('./routes/mobile-api.js')",
+    )
+    .replace("const { dropVoiceDeviceStreams } = require('./mobile/voice/routes.js')", '');
+  assert.notEqual(mutated, src, '变异必须命中源码');
+  const missing = destructuredRequires(mutated).filter((entry) => !exportedBy(entry));
+  assert.deepEqual(missing.map((entry) => entry.name), ['dropVoiceDeviceStreams']);
 });
 
 test('下发配置的闭包不读失效的 ctx.webServer，父端口在挂载时缓存', () => {
@@ -259,12 +324,6 @@ test('装配逐块兜住：路由撞车只丢那一条，一块挂不上不影�
   // **不进** mount 的逐块兜住——如实抛出让这一代装载失败、交给外壳重试，而不是静默当成功
   // 留下一张永久 500 的接口表（别的块仍逐块兜住，互不影响）。
   assert.doesNotMatch(src, /mount\('apiProxy 兼容桥'/, 'apiProxy 兼容桥不许被 mount 吞掉：它缺失时整张移动读接口都会 500');
-});
-
-test('外壳包装宿主的路由注册时可叠加、撤离不摘别人的那层', () => {
-  const shell = read(path.join(LIB, 'index.js'));
-  assert.match(shell, /const wrapper = function register\(route\)/, '包装要留一个可比较的引用');
-  assert.match(shell, /if \(server\.register === wrapper\) server\.register = outer/, '只在「现在挂的是我们这层」时才还原，否则会摘掉别的插件叠在上面的包装');
 });
 
 test('传输与长连接由外壳持有，实现只通过服务取用', () => {

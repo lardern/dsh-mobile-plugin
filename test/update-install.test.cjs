@@ -1,8 +1,14 @@
+/** 2026-12-26：hoisted workspace 下 filtered install 清掉聚合包顶层链接的收尾守卫。 */
+/** 2026-12-14：旧代留在进程上的失败账是 Set，新代不能因此每拍抛错。 */
+/** 2026-12-12：覆盖自动更新失败后退避重试——到点能装上、6 次封顶、成功销账。 */
 /** 2026-12-07：装载补登记——市场/手工装的版本不走自更新，也要把本体和平台包写进白名单。 */
 /** 覆盖排除清单被 pnpm 折行时的合并与插入位置。 */
 /** 覆盖更新半途改盘、依赖缺失与旧版重新安装的恢复结果。 */
 /** 文件被占用那一条也要给出能照着做的提示，不只是一段原始日志。 */
 'use strict';
+
+// 双源查询默认还会问 GitHub；这一组用例只测 npm 主源的安装判定，把备源钉到无人监听的回环地址，避免打真实网络。
+process.env.DSHM_GITHUB_RELEASE_BASE = 'http://127.0.0.1:1';
 
 /**
  * 「自己装新版」这条路的守卫。
@@ -17,9 +23,8 @@
  *   · **只有注册表来源才装**：`link:` / `file:` / `workspace:` 都是有人明确安排的装法
  *     （开发机就这么跑），装一次 npm 版会把那个指向换掉、本地改动从此不生效。这道门排在
  *     挑包管理器之前 —— 「这台不该装」与「这台装不了」是两件事，不能混成同一条失败。
- *   · **只有 force / auto 才跳过「新发布先晾一会儿」**：手动点的那一下是用户明说「装吧」，
- *     auto 是「一检测到新版就立刻装」，两者一开始就带开关；其余调用（平时装机、没标 auto
- *     的那条）仍然要按供应链那点等待走，撞上策略才重试一次。
+ *   · **只放行本次目标版本，不再全局关冷静期**（需求变更）：装前把目标精确版本与清单声明的
+ *     可选依赖预写进排除清单，profile 自己的 minimumReleaseAge 继续约束别的插件的 latest 依赖。
  *   · **自动那一轮照样要有新版才装**（自动这条跳过了「有对话在跑」那道闸）：不因为带上了
  *     发布时长开关就变成每 2 分钟把同一个版本重装一遍。
  *
@@ -41,7 +46,7 @@ const test = require('node:test');
 const PLUGIN = 'dsh-mobile-plugin';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mobile-install-'));
 
-const { installLatest, installLatestIfNeeded, declaredSource, toolSearchDirs, normalizeInvocation, runningAgentIds, profileRegistry, recordInstalledExclusions, cmdInvocation, runCommand, withProfileLock, DEFAULT_NAME, appendUpdateLog, readUpdateLog, UPDATE_LOG_KEEP_DAYS } = require('../lib/update-install.cjs');
+const { installLatest, installLatestIfNeeded, declaredSource, toolSearchDirs, normalizeInvocation, runningAgentIds, profileRegistry, recordInstalledExclusions, cmdInvocation, runCommand, withProfileLock, DEFAULT_NAME, appendUpdateLog, readUpdateLog, UPDATE_LOG_KEEP_DAYS, autoDeferral, recordAutoFailure, clearAutoFailure, AUTO_RETRY_BASE_MS, AUTO_RETRY_MAX_MS, AUTO_RETRY_MAX_ATTEMPTS } = require('../lib/update-install.cjs');
 
 /** 造一个假 profile：`<tmp>/profiles/desktop/node_modules/<插件>` 里放一个版本号。 */
 function makeProfile(label, version) {
@@ -82,6 +87,15 @@ function makeFakePnpm(label) {
       `    printf '{"name":"dsh-mobile-tailcat-linux-x64","version":"1.0.0"}\\n' > node_modules/dsh-mobile-tailcat-linux-x64/package.json`,
       '    ;;',
       '  noop) : ;;',
+      '  mirror-only)',
+      '    case "$*" in',
+      '      *gh-proxy.com*)',
+      `        mkdir -p node_modules/${PLUGIN}`,
+      `        printf '{"name":"${PLUGIN}","version":"%s"}\\n' "$FAKE_PNPM_VERSION" > node_modules/${PLUGIN}/package.json`,
+      '        ;;',
+      '      *) echo "boom: 直连不通" >&2; exit 7 ;;',
+      '    esac',
+      '    ;;',
       '  eperm) echo "[ERR_PNPM_EPERM] EPERM: operation not permitted, rename tailcat_tmp -> tailcat" >&2; exit 1 ;;',
       '  fail) echo "boom: 装不了" >&2; exit 7 ;;',
       // pnpm 10.4 及以前在 workspace 根上跑 add 就是这么拒的（profile 自己带 pnpm-workspace.yaml）。
@@ -93,19 +107,6 @@ function makeFakePnpm(label) {
       '        ;;',
       '      *)',
       '        echo "ERR_PNPM_ADDING_TO_ROOT  Running this command will add the dependency to the workspace root, which might not be what you want" >&2',
-      '        exit 1',
-      '        ;;',
-      '    esac',
-      '    ;;',
-      '  agefail)',
-      '    case "$*" in',
-      '      *minimum-release-age=0*)',
-      `        mkdir -p node_modules/${PLUGIN}`,
-      `        printf '{"name":"${PLUGIN}","version":"%s"}\\n' "$FAKE_PNPM_VERSION" > node_modules/${PLUGIN}/package.json`,
-      '        ;;',
-      '      *)',
-      '        echo "[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] 1 lockfile entries failed verification:" >&2',
-      '        echo "  billion-context@0.1.192 was published at 2026-10-10T15:32:29.720Z, within the minimumReleaseAge cutoff" >&2',
       '        exit 1',
       '        ;;',
       '    esac',
@@ -132,10 +133,145 @@ function makeMarkerPnpm(label) {
   return { binDir, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : []) };
 }
 
+/**
+ * 模拟 pnpm 11 的冷静期校验与全局置 0 的副作用（issue #167）：
+ * 一旦把 minimumReleaseAge 全局置 0，别的插件声明 latest 的传递依赖就被刷新进 lockfile，
+ * 随后任何普通 add/remove 校验整份 lockfile 都会报 ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION；
+ * 只装前预登记本次目标精确版本时，别的 latest 依赖保持原样，整条链都能装上。
+ */
+function makeAgePolicyPnpm(label, optionalDependencies = {}) {
+  const binDir = path.join(TMP, `age-policy-${label}`);
+  fs.mkdirSync(binDir, { recursive: true });
+  const log = path.join(binDir, 'calls.log');
+  const checker = path.join(binDir, 'check-exclude.cjs');
+  fs.writeFileSync(checker, [
+    "'use strict';",
+    'const fs = require("node:fs");',
+    'const [file, pkg, version] = process.argv.slice(2);',
+    'const lines = fs.readFileSync(file, "utf8").split("\\n");',
+    'const at = lines.findIndex(line => /^minimumReleaseAgeExclude\\s*:/.test(line));',
+    'if (at === -1) process.exit(1);',
+    'let current = null;',
+    'const entries = [];',
+    'for (let i = at + 1; i < lines.length; i += 1) {',
+    '  const line = lines[i];',
+    '  if (/^\\s*$/.test(line) || /^\\s*#/.test(line)) { current = null; continue; }',
+    '  const item = /^(\\s*)-(\\s+|$)/.exec(line);',
+    '  if (item) { current = { indent: item[1].length, text: line.slice(item[0].length).trim() }; entries.push(current); continue; }',
+    '  if (!/^\\s/.test(line)) break;',
+    '  if (!current || line.search(/\\S/) <= current.indent) process.exit(1);',
+    '  current.text += " " + line.trim();',
+    '}',
+    'const ok = entries.some(entry => {',
+    '  const parts = entry.text.split("||").map(part => part.trim()).filter(Boolean);',
+    '  if (!parts.length) return false;',
+    '  const name = parts[0].slice(0, parts[0].lastIndexOf("@"));',
+    '  const versions = parts.map(part => part.slice(part.lastIndexOf("@") + 1));',
+    '  return name === pkg && versions.includes(version);',
+    '});',
+    'process.exit(ok ? 0 : 1);',
+    '',
+  ].join('\n'));
+  const required = [`${PLUGIN}@0.2.0`, ...Object.entries(optionalDependencies).map(([dep, ver]) => `${dep}@${ver}`)];
+  const manifestJson = JSON.stringify({ name: PLUGIN, version: '0.2.0', optionalDependencies });
+  const file = path.join(binDir, 'pnpm');
+  fs.writeFileSync(file, [
+    '#!/bin/sh',
+    'PATH=/usr/bin:/bin:$PATH',
+    `echo "$@" >> "${log}"`,
+    'if [ "$1" = "--version" ]; then echo "11.7.0"; exit 0; fi',
+    'if [ "$PNPM_CONFIG_MINIMUM_RELEASE_AGE" = "0" ] || echo "$*" | grep -q -- "--config.minimum-release-age=0"; then',
+    '  echo "other-plugin@9.9.9" > pnpm-lock.yaml',
+    'else',
+    '  echo "other-plugin@1.2.3" > pnpm-lock.yaml',
+    'fi',
+    'IS_SELF_UPDATE=0',
+    'if [ "$1" = "add" ]; then case "$2" in *dsh-mobile-plugin*) IS_SELF_UPDATE=1 ;; esac; fi',
+    'if [ "$IS_SELF_UPDATE" -ne 1 ]; then',
+    '  if grep -q -- "other-plugin@9.9.9" pnpm-lock.yaml && ! grep -q -- "other-plugin@9.9.9" pnpm-workspace.yaml; then',
+    '    echo "[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] other-plugin@9.9.9 was published within the minimumReleaseAge cutoff" >&2',
+    '    exit 1',
+    '  fi',
+    'fi',
+    ...required.flatMap(spec => {
+      const at = spec.lastIndexOf('@');
+      const pkg = spec.slice(0, at);
+      const version = spec.slice(at + 1);
+      return [
+        `if ! "${process.execPath}" "${checker}" pnpm-workspace.yaml "${pkg}" "${version}"; then`,
+        `  echo "[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] ${spec} was published within the minimumReleaseAge cutoff" >&2`,
+        '  exit 1',
+        'fi',
+      ];
+    }),
+    'if [ "$IS_SELF_UPDATE" -eq 1 ]; then',
+    `  mkdir -p node_modules/${PLUGIN}`,
+    `  printf '%s\\n' '${manifestJson}' > node_modules/${PLUGIN}/package.json`,
+    'fi',
+    'exit 0',
+    '',
+  ].join('\n'));
+  fs.chmodSync(file, 0o755);
+  return { binDir, log, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : []) };
+}
+
 /** 一个「宿主发布的」包管理器调用：真的能装（宿主那个 pnpm 的角色）。 */
 function hostInvocation(binDir) {
   return { command: path.join(binDir, 'pnpm'), args: [], env: { FAKE_PNPM_FROM_HOST: '1' } };
 }
+
+/**
+ * 模拟 pnpm 11 在 hoisted workspace 根上 `pnpm add` 的副作用（issue #175）：
+ * 清掉聚合包通过 `workspace:*` 平铺到顶层的子插件链接，并在状态文件里写 `filteredInstall: true`；
+ * 随后全量 `pnpm install --frozen-lockfile` 把这些链接铺回来、状态写回 false。
+ */
+function makeFilteredWorkspacePnpm(label, { failRebuild = false } = {}) {
+  const binDir = path.join(TMP, `filtered-workspace-${label}`);
+  fs.mkdirSync(binDir, { recursive: true });
+  const log = path.join(binDir, 'calls.log');
+  const file = path.join(binDir, 'pnpm');
+  fs.writeFileSync(file, [
+    '#!/bin/sh',
+    'PATH=/usr/bin:/bin:$PATH',
+    `echo "$@" >> "${log}"`,
+    'if [ "$1" = "--version" ]; then echo "11.28.5"; exit 0; fi',
+    'if [ "$1" = "add" ]; then',
+    '  rm -f node_modules/dsh-sub-*',
+    '  echo "{\\"filteredInstall\\": true}" > node_modules/.pnpm-workspace-state-v1.json',
+    `  mkdir -p node_modules/${PLUGIN}`,
+    `  printf '{"name":"${PLUGIN}","version":"%s"}\\n' "$FAKE_PNPM_VERSION" > node_modules/${PLUGIN}/package.json`,
+    '  exit 0',
+    'fi',
+    'if [ "$1" = "install" ]; then',
+    failRebuild
+      ? '  echo "[ERR_PNPM_EPERM] 顶层链接重铺失败" >&2; exit 1'
+      : [
+          '  for i in 0 1 2; do ln -s "../local/dsh-sub-$i" "node_modules/dsh-sub-$i"; done',
+          '  echo "{\\"filteredInstall\\": false}" > node_modules/.pnpm-workspace-state-v1.json',
+          '  exit 0',
+        ].join('\n'),
+    'fi',
+    'exit 0',
+    '',
+  ].join('\n'));
+  fs.chmodSync(file, 0o755);
+  return { binDir, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : []) };
+}
+
+function makeFilteredWorkspaceProfile(label, version) {
+  const profile = makeProfile(label, version);
+  const local = path.join(profile.profileDir, 'local');
+  for (let i = 0; i < 3; i += 1) {
+    const name = `dsh-sub-${i}`;
+    fs.mkdirSync(path.join(local, name), { recursive: true });
+    fs.writeFileSync(path.join(local, name, 'package.json'), JSON.stringify({ name, version: '1.0.0' }));
+    fs.symlinkSync(path.join('..', 'local', name), path.join(profile.nodeModules, name), 'dir');
+  }
+  fs.writeFileSync(path.join(profile.nodeModules, '.pnpm-workspace-state-v1.json'), '{"filteredInstall": false}\n');
+  return profile;
+}
+
+const hasSubLinks = nodeModules => [0, 1, 2].every(i => fs.existsSync(path.join(nodeModules, `dsh-sub-${i}`)));
 
 /** 只让假 pnpm 被找到：给一组只含它的目录 + 空 PATH。 */
 function isolatedEnv(binDir, extra = {}) {
@@ -185,6 +321,50 @@ test('装成功：盘上版本真的变了才算装上，命令里带包名与�
   assert.match(result.command, /^pnpm add dsh-mobile-plugin@0\.2\.0/);
   assert.equal(result.source, 'npm');
   assert.equal(fake.calls().length, 1, '只该跑一次');
+});
+
+test('GitHub 备源给出 tarball：直接把这份包交给包管理器，不按包名回源', async () => {
+  const profile = makeProfile('tarball', '0.1.60');
+  const fake = makeFakePnpm('ok');
+  const url = 'https://github.com/WNLUO/dsh-mobile-plugin/releases/download/plugin-latest/dsh-mobile-plugin-0.2.0.tgz';
+  const result = await installLatest({
+    profileNodeModules: profile.nodeModules,
+    version: '0.2.0',
+    tarball: url,
+    dirs: [fake.binDir],
+    env: isolatedEnv(fake.binDir),
+  });
+  assert.equal(result.installed, true);
+  // 需求变更：改为只放行本次目标版本，不再全局置 0（装前预登记排除清单）。
+  assert.equal(result.command, `pnpm add ${url} --config.auto-install-peers=false --config.ignore-workspace-root-check=true --config.strict-dep-builds=false`);
+
+  // 非 https 的外来地址一律不装，退回按包名从注册表装。
+  const fallback = makeFakePnpm('ok');
+  const unsafe = await installLatest({
+    profileNodeModules: makeProfile('tarball-unsafe', '0.1.60').nodeModules,
+    version: '0.2.0',
+    tarball: 'http://evil.test/plugin.tgz',
+    dirs: [fallback.binDir],
+    env: isolatedEnv(fallback.binDir),
+  });
+  assert.equal(unsafe.installed, true);
+  assert.match(unsafe.command, /^pnpm add dsh-mobile-plugin@0\.2\.0/);
+});
+
+test('备源 tarball 候选列表：直连失败就换镜像，直到装上为止', async () => {
+  const profile = makeProfile('tarball-candidates', '0.1.60');
+  const fake = makeFakePnpm('mirror-only');
+  const first = 'https://github.com/WNLUO/dsh-mobile-plugin/releases/download/plugin-latest/dsh-mobile-plugin-0.2.0.tgz';
+  const mirror = 'https://gh-proxy.com/https://github.com/WNLUO/dsh-mobile-plugin/releases/download/plugin-latest/dsh-mobile-plugin-0.2.0.tgz';
+  const result = await installLatest({
+    profileNodeModules: profile.nodeModules,
+    version: '0.2.0',
+    tarball: [first, mirror],
+    dirs: [fake.binDir],
+    env: isolatedEnv(fake.binDir, { FAKE_PNPM_MODE: 'mirror-only' }),
+  });
+  assert.equal(result.installed, true);
+  assert.equal(fake.calls().length, 2, '第一个候选失败后尝试了镜像');
 });
 
 test('装之前先给外壳一次机会把正在跑的那一代备份走（包管理器一跑旧目录就没了）', async () => {
@@ -516,7 +696,8 @@ test('所有安装都带齐那几个开关：命令行与环境变量各带一�
   const fake = makeFakePnpm('quiet');
   await installLatest({ profileNodeModules: profile.nodeModules, version: '0.2.0', dirs: [fake.binDir], env: isolatedEnv(fake.binDir) });
   assert.match(fake.calls()[0], /auto-install-peers=false/, 'peer 里有一串 npm 上根本没有的 @deepseek-ai/*，必须显式关掉');
-  assert.match(fake.calls()[0], /--config\.minimum-release-age=0/, '不再分哪一档才跳过晾置期：手动那一档同样要即时');
+  // 需求变更：改为只放行本次目标版本，不再全局置 0（装前预登记排除清单）。
+  assert.doesNotMatch(fake.calls()[0], /minimum-release-age/, '手动这一档也不许全局关冷静期');
   assert.match(fake.calls()[0], /--config\.ignore-workspace-root-check=true/, 'profile 自己是 workspace 根，老 pnpm 拿 ERR_PNPM_ADDING_TO_ROOT 拒掉这一句 add');
   assert.match(fake.calls()[0], /--config\.strict-dep-builds=false/, 'profile 里别的插件批没批安装脚本与这一版无关，pnpm 不该拿 ERR_PNPM_IGNORED_BUILDS 把装完的更新判成失败');
   assert.equal(fake.calls().length, 1, '开关一开始就带上，不许先失败一次再靠重试绕过去');
@@ -553,7 +734,8 @@ test('策略开关走环境变量那一份：pnpm 12 只认它', async () => {
   fs.chmodSync(file, 0o755);
   const result = await installLatest({ profileNodeModules: profile.nodeModules, version: '0.2.0', dirs: [binDir], env: isolatedEnv(binDir) });
   assert.equal(result.installed, true);
-  assert.equal(fs.readFileSync(log, 'utf8').trim(), 'false|0|true|false', '几个开关都要以 PNPM_CONFIG_* 传给 pnpm');
+  // 需求变更：改为只放行本次目标版本，不再全局置 0；其余开关仍以 PNPM_CONFIG_* 传给 pnpm。
+  assert.equal(fs.readFileSync(log, 'utf8').trim(), 'false||true|false', '不再传 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0');
 });
 
 test('来源判定：npm / file / link / workspace，读不到就说不知道', () => {
@@ -760,7 +942,8 @@ test('有 agent 在跑：不动盘、如实报 AGENTS_RUNNING、可说「再试�
     });
     assert.equal(automatic.installed, true, '自动更新要跳过「有对话在跑」那道闸');
     assert.equal(automatic.installedVersion, '0.2.0');
-    assert.match(autoFake.calls()[0], /minimum-release-age=0/, '自动那一轮也跳过发布晾置期');
+    // 需求变更：改为只放行本次目标版本，不再全局置 0；自动那一轮同样靠装前预登记。
+    assert.doesNotMatch(autoFake.calls()[0], /minimum-release-age/, '自动那一轮也不许全局关冷静期');
   });
 });
 
@@ -836,6 +1019,107 @@ test('自动装失败的版本本进程不再每两分钟重装：手动与新�
   }
 });
 
+test('旧代留在进程上的 Set 不会卡死自动更新', async () => {
+  // 0.5.181 及更早把失败账记成 Set；热更到新代后进程上留着的还是那个 Set。
+  const key = Symbol.for('dsh-mobile-plugin.autoFailedVersions');
+  delete globalThis[key];
+  try {
+    await withRegistry('0.2.0', async () => {
+      const profile = makeProfile('legacy-set', '0.1.60');
+      const fake = makeFakePnpm('legacy-set');
+      globalThis[key] = new Set([`${profile.nodeModules}\n0.2.0`]);
+      const outcome = await installLatestIfNeeded({
+        profileNodeModules: profile.nodeModules,
+        auto: true,
+        dirs: [fake.binDir],
+        env: isolatedEnv(fake.binDir),
+      });
+      assert.equal(outcome.installed, true, '旧 Set 不该把自动更新打成 TypeError');
+      assert.equal(outcome.installedVersion, '0.2.0');
+      assert.ok(globalThis[key] instanceof Map, '旧账要被换成新账本');
+    });
+  } finally {
+    delete globalThis[key];
+  }
+});
+
+test('自动装失败改为退避：窗口内让路、到点再试、连续 6 次才停手', () => {
+  const key = Symbol.for('dsh-mobile-plugin.autoFailedVersions');
+  delete globalThis[key];
+  try {
+    const nm = '/tmp/profile/backoff-nm';
+    const t0 = 1_000_000_000;
+    assert.equal(AUTO_RETRY_BASE_MS, 30 * 60 * 1000);
+    assert.equal(AUTO_RETRY_MAX_MS, 6 * 60 * 60 * 1000);
+    assert.equal(AUTO_RETRY_MAX_ATTEMPTS, 6);
+    assert.equal(autoDeferral(nm, '0.2.0', t0), null, '没失败过：直接放行');
+
+    const delays = [];
+    let now = t0;
+    for (let i = 1; i <= AUTO_RETRY_MAX_ATTEMPTS; i += 1) {
+      recordAutoFailure(nm, '0.2.0', now);
+      const entry = globalThis[key].get(`${nm}\n0.2.0`);
+      assert.equal(entry.attempts, i);
+      delays.push(entry.nextRetryAt - now);
+      const within = autoDeferral(nm, '0.2.0', entry.nextRetryAt - 1);
+      if (i < AUTO_RETRY_MAX_ATTEMPTS) {
+        assert.ok(within && within.attempts === i && within.exhausted === false, `第 ${i} 次失败：窗口内要让路`);
+      } else {
+        assert.ok(within && within.exhausted === true, '第 6 次失败后不再等窗口，直接停手');
+      }
+      const at = autoDeferral(nm, '0.2.0', entry.nextRetryAt);
+      if (i < AUTO_RETRY_MAX_ATTEMPTS) assert.equal(at, null, `第 ${i} 次失败：到点要放行再试`);
+      else assert.equal(at.exhausted, true, '连续 6 次失败才停手等下一版');
+      now = entry.nextRetryAt;
+    }
+    assert.deepEqual(delays, [30 * 60e3, 60 * 60e3, 120 * 60e3, 240 * 60e3, 360 * 60e3, 360 * 60e3]);
+    assert.equal(autoDeferral(nm, '0.3.0', now), null, '新版本 key 不同，不被旧失败挡住');
+    clearAutoFailure(nm, '0.2.0');
+    assert.equal(autoDeferral(nm, '0.2.0', now), null, '销账后重新从第 1 次算');
+  } finally {
+    delete globalThis[key];
+  }
+});
+
+test('tarball 404 恢复后自动重试能装上：不再永久卡在旧版', async () => {
+  const key = Symbol.for('dsh-mobile-plugin.autoFailedVersions');
+  delete globalThis[key];
+  try {
+    await withRegistry('0.2.0', async () => {
+      const profile = makeProfile('auto-backoff-recover', '0.1.60');
+      const fake = makeFakePnpm('auto-backoff-recover');
+      const opts = {
+        profileNodeModules: profile.nodeModules,
+        auto: true,
+        dirs: [fake.binDir],
+        env: isolatedEnv(fake.binDir, { FAKE_PNPM_MODE: 'fail' }),
+      };
+      const first = await installLatestIfNeeded(opts);
+      assert.equal(first.installed, false);
+      assert.equal(first.failure.code, 'INSTALL_FAILED');
+      assert.equal(fake.calls().length, 1);
+      assert.equal(globalThis[key].get(`${profile.nodeModules}\n0.2.0`)?.attempts, 1);
+
+      // 窗口内就算 tarball 已恢复（假 pnpm 改成 ok）也不动盘，避免每两分钟重装回滚抢写锁。
+      const within = await installLatestIfNeeded({ ...opts, env: isolatedEnv(fake.binDir) });
+      assert.equal(within.skipped, true);
+      assert.equal(within.failure.code, 'AUTO_VERSION_DEFERRED');
+      assert.match(within.failure.message, /退避到/);
+      assert.equal(fake.calls().length, 1, '窗口内不许再跑包管理器');
+
+      // 把退避时刻拨到过去 = 时间到了；tarball 此时已恢复，应自动装上。
+      globalThis[key].get(`${profile.nodeModules}\n0.2.0`).nextRetryAt = Date.now() - 1;
+      const recovered = await installLatestIfNeeded({ ...opts, env: isolatedEnv(fake.binDir) });
+      assert.equal(recovered.installed, true, 'tarball 恢复后到点要能装上，不再永久卡旧版');
+      assert.equal(recovered.installedVersion, '0.2.0');
+      assert.equal(fake.calls().length, 2);
+      assert.equal(globalThis[key].has(`${profile.nodeModules}\n0.2.0`), false, '装成要销账');
+    });
+  } finally {
+    delete globalThis[key];
+  }
+});
+
 test('等锁让路不算失败：松开锁后照常再试', async () => {
   const key = Symbol.for('dsh-mobile-plugin.autoFailedVersions');
   delete globalThis[key];
@@ -875,7 +1159,7 @@ test('变异证明：去掉失败记账，自动就会每两分钟重装', async
   const { createRequire } = require('node:module');
   const file = require.resolve('../lib/update-install.cjs');
   const source = fs.readFileSync(file, 'utf8');
-  const marker = 'autoFailedVersions().add(autoFailKey(profileNodeModules, check.latestVersion))';
+  const marker = 'recordAutoFailure(profileNodeModules, check.latestVersion, now)';
   assert.ok(source.includes(marker), '变异锚点要存在');
   const mod = { exports: {} };
   vm.runInNewContext(source.replace(marker, 'void 0'), {
@@ -1038,6 +1322,98 @@ test('装成功后，插件声明的可选依赖按声明版本登记（所有�
   assert.match(yaml, /dsh-mobile-tailcat-win32-x64@1\.0\.0/, '没装到盘上的平台变体也要按声明版本登记');
   assert.equal((yaml.match(/dsh-mobile-tailcat-linux-x64/g) || []).length, 1, '同一个包只登记一次');
   assert.equal((yaml.match(/dsh-mobile-tailcat-win32-x64/g) || []).length, 1, '同一个包只登记一次');
+});
+
+test('需求变更：自更新只放行本次目标版本，不再全局置 0，别的插件 latest 依赖不被刷新', async () => {
+  const profile = makeProfile('age-policy', '0.1.60');
+  const optionalDependencies = {
+    'dsh-mobile-tailcat-linux-x64': '1.0.1',
+    'dsh-mobile-tailcat-win32-x64': '1.0.1',
+  };
+  fs.writeFileSync(path.join(profile.profileDir, 'package.json'), JSON.stringify({
+    name: 'p', private: true,
+    dependencies: { [PLUGIN]: '^0.1.60', 'other-plugin': 'latest' },
+  }));
+  fs.writeFileSync(
+    path.join(profile.profileDir, 'pnpm-workspace.yaml'),
+    'packages:\n  - .\nminimumReleaseAge: 1440\nminimumReleaseAgeExclude:\n  - other-plugin@1.2.3\n  - dsh-mobile-plugin@0.1.60\n',
+  );
+  fs.writeFileSync(path.join(profile.profileDir, 'pnpm-lock.yaml'), 'other-plugin@1.2.3\n');
+  const fake = makeAgePolicyPnpm('update', optionalDependencies);
+  const env = isolatedEnv(fake.binDir, { FAKE_PNPM_MODE: 'age-policy' });
+  const result = await installLatest({
+    profileNodeModules: profile.nodeModules,
+    version: '0.2.0',
+    manifest: { name: PLUGIN, version: '0.2.0', optionalDependencies },
+    dirs: [fake.binDir],
+    env,
+  });
+  assert.equal(result.installed, true, '目标精确版本与目标清单声明的可选依赖装前已进排除清单');
+  assert.equal(result.failure, null);
+  const yaml = fs.readFileSync(path.join(profile.profileDir, 'pnpm-workspace.yaml'), 'utf8');
+  assert.match(yaml, /^  - dsh-mobile-plugin@0\.1\.60 \|\| 0\.2\.0$/m, '目标精确版本并进原行');
+  for (const [dep, ver] of Object.entries(optionalDependencies)) {
+    assert.match(yaml, new RegExp(`^  - ${dep}@${ver}$`, 'm'), `${dep} 按目标清单版本预登记`);
+  }
+  assert.match(yaml, /^  - other-plugin@1\.2\.3$/m, '别人的排除条目保持原样');
+  assert.equal(/other-plugin@9\.9\.9/.test(yaml), false, '无关条目不被刷新进排除清单');
+  assert.equal(fs.readFileSync(path.join(profile.profileDir, 'pnpm-lock.yaml'), 'utf8').trim(), 'other-plugin@1.2.3');
+
+  // 随后普通 add / remove：不带全局 0、profile 自己的冷静期继续生效、锁文件里其它 latest 依赖没被刷新。
+  for (const args of [['add', 'some-other-plugin@1.0.0'], ['remove', 'some-other-plugin']]) {
+    const follow = await runCommand(path.join(fake.binDir, 'pnpm'), args, { cwd: profile.profileDir, env, timeoutMs: 20000 });
+    assert.equal(follow.ok, true, `普通 ${args[0]} 不该被冷静期挡住：${follow.output}`);
+  }
+  assert.doesNotMatch(result.command, /minimum-release-age/, '需求变更：改为只放行本次目标版本，不再全局置 0');
+  assert.equal(fake.calls().some(line => /minimum-release-age/.test(line)), false, '自更新与普通装卸都不带全局 0');
+  assert.equal(fs.readFileSync(path.join(profile.profileDir, 'pnpm-lock.yaml'), 'utf8').trim(), 'other-plugin@1.2.3', '无关 latest 依赖没被刷新');
+  assert.equal(fs.readFileSync(path.join(profile.profileDir, 'pnpm-workspace.yaml'), 'utf8'), yaml, '普通装卸不往排除清单里补无关条目');
+});
+
+test('需求变更：查更新带出目标清单，自更新按清单预登记目标与平台包版本', async () => {
+  const profile = makeProfile('age-policy-check', '0.1.60');
+  const optionalDependencies = {
+    'dsh-mobile-tailcat-linux-x64': '1.0.2',
+    'dsh-mobile-tailcat-win32-x64': '1.0.2',
+  };
+  fs.writeFileSync(
+    path.join(profile.profileDir, 'pnpm-workspace.yaml'),
+    'packages:\n  - .\nminimumReleaseAge: 1440\nminimumReleaseAgeExclude:\n  - dsh-mobile-plugin@0.1.60\n',
+  );
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      name: PLUGIN,
+      version: '0.2.0',
+      dist: { tarball: 'https://registry.npmjs.org/dsh-mobile-plugin/-/dsh-mobile-plugin-0.2.0.tgz' },
+      optionalDependencies,
+    }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const previous = process.env.DSHM_NPM_REGISTRY;
+  process.env.DSHM_NPM_REGISTRY = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const fake = makeAgePolicyPnpm('check', optionalDependencies);
+    const result = await installLatestIfNeeded({
+      profileNodeModules: profile.nodeModules,
+      auto: true,
+      dirs: [fake.binDir],
+      env: isolatedEnv(fake.binDir, { FAKE_PNPM_MODE: 'age-policy' }),
+      agents: { list: () => [{ id: 'session-a', status: 'running' }] },
+    });
+    assert.equal(result.installed, true);
+    assert.equal(result.check.manifest.version, '0.2.0');
+    assert.doesNotMatch(result.command, /minimum-release-age/, '需求变更：改为只放行本次目标版本，不再全局置 0');
+    const yaml = fs.readFileSync(path.join(profile.profileDir, 'pnpm-workspace.yaml'), 'utf8');
+    assert.match(yaml, /^  - dsh-mobile-plugin@0\.1\.60 \|\| 0\.2\.0$/m);
+    for (const [dep, ver] of Object.entries(optionalDependencies)) {
+      assert.match(yaml, new RegExp(`^  - ${dep}@${ver}$`, 'm'), `${dep} 按查到的目标清单预登记`);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.DSHM_NPM_REGISTRY;
+    else process.env.DSHM_NPM_REGISTRY = previous;
+    await new Promise(resolve => server.close(resolve));
+  }
 });
 
 test('排除清单：已有条目被折成两行，也要合回一行再并进新版本', async () => {
@@ -1406,4 +1782,38 @@ test('装载补登记：写不进的条目只跳过，不影响其余条目，�
   fs.writeFileSync(workspace, 'packages:\n  - .\nminimumReleaseAge: 1440\n');
   fs.chmodSync(workspace, 0o400);
   assert.doesNotThrow(() => recordInstalledExclusions(profile.nodeModules));
+});
+
+test('hoisted workspace：filtered install 清掉聚合包顶层链接后，补一次全量 install 再报装上', async () => {
+  const profile = makeFilteredWorkspaceProfile('filtered-workspace-ok', '0.1.60');
+  const fake = makeFilteredWorkspacePnpm('ok');
+  const result = await installLatest({
+    profileNodeModules: profile.nodeModules,
+    version: '0.2.0',
+    dirs: [fake.binDir],
+    env: isolatedEnv(fake.binDir),
+  });
+  assert.equal(result.installed, true);
+  assert.equal(result.failure, null);
+  assert.equal(result.installedVersion, '0.2.0');
+  assert.equal(fake.calls().length, 2, 'add 之后补一次全量 install');
+  assert.match(fake.calls()[0], /^add /);
+  assert.match(fake.calls()[1], /^install --frozen-lockfile/);
+  assert.equal(hasSubLinks(profile.nodeModules), true, '聚合包间接引入的顶层链接全部回来');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(profile.nodeModules, '.pnpm-workspace-state-v1.json'), 'utf8')).filteredInstall, false);
+});
+
+test('hoisted workspace：补装全量 install 失败就不报装上，失败信息带上补装输出', async () => {
+  const profile = makeFilteredWorkspaceProfile('filtered-workspace-fail', '0.1.60');
+  const fake = makeFilteredWorkspacePnpm('fail', { failRebuild: true });
+  const result = await installLatest({
+    profileNodeModules: profile.nodeModules,
+    version: '0.2.0',
+    dirs: [fake.binDir],
+    env: isolatedEnv(fake.binDir),
+  });
+  assert.equal(result.installed, false);
+  assert.equal(result.failure?.code, 'INSTALL_FAILED');
+  assert.match(result.command, /^pnpm install --frozen-lockfile/);
+  assert.match(result.output, /顶层链接重铺失败/);
 });

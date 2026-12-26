@@ -1,14 +1,12 @@
-<!-- 移动端插件功能、连接设置与开发说明。2026-12-09：合作平台首位加 ModelGo 横幅与介绍。2026-12-07：安卓下载统一为全语言包。2026-12-07：合作平台加模真真横幅与介绍。2026-12-04：合作方对外名称补上「 AI」。 -->
+<!-- 移动端插件功能、连接设置与开发说明。2026-12-14：三端各留一个下载徽章，安卓改指官网下载页。2026-12-11：移除 iOS TestFlight 测试版下载徽章。2026-12-09：合作平台首位加 ModelGo 横幅与介绍。2026-12-07：安卓下载统一为全语言包。2026-12-07：合作平台加模真真横幅与介绍。2026-12-04：合作方对外名称补上「 AI」。 -->
 <h3 align="center">AI-HUB 移动端插件</h3>
 
 ![AI-HUB：手机和平板上的 DeepSeek Harness 会话界面](https://raw.githubusercontent.com/WNLUO/dsh-mobile-plugin/main/assets/banner.jpg)
 
 <p align="center">
-  <a href="https://app.wnluo.com/api/public/apps/14/download-latest"><img alt="安卓 分发下载" src="https://img.shields.io/badge/%E5%AE%89%E5%8D%93-%E5%88%86%E5%8F%91%E4%B8%8B%E8%BD%BD-3DDC84?style=for-the-badge&logo=android&logoColor=white"></a>
-  <a href="https://github.com/WNLUO/dsh-mobile-plugin/releases/latest/download/ai-hub-android-cn.apk"><img alt="安卓 GitHub 简繁中文版" src="https://img.shields.io/badge/%E5%AE%89%E5%8D%93-GitHub%E4%B8%AD%E6%96%87%E7%89%88-181717?style=for-the-badge&logo=github"></a>
+  <a href="https://ai-hub.wnluo.com/android/"><img alt="安卓 下载" src="https://img.shields.io/badge/%E5%AE%89%E5%8D%93-%E4%B8%8B%E8%BD%BD-3DDC84?style=for-the-badge&logo=android&logoColor=white"></a>
   <a href="https://ai-hub.wnluo.com/ios"><img alt="App Store" src="https://img.shields.io/badge/App_Store-%E4%B8%8B%E8%BD%BD-black?style=for-the-badge&logo=appstore&logoColor=white"></a>
-  <a href="https://testflight.apple.com/join/4fn5PCMD"><img alt="苹果测试版 下载" src="https://img.shields.io/badge/%E8%8B%B9%E6%9E%9C%E6%B5%8B%E8%AF%95%E7%89%88-%E4%B8%8B%E8%BD%BD-0D96F6?style=for-the-badge&logo=apple&logoColor=white"></a>
-  <a href="https://app.wnluo.com/api/public/harmony/download-latest"><img alt="鸿蒙内测 下载" src="https://img.shields.io/badge/%E9%B8%BF%E8%92%99%E5%86%85%E6%B5%8B-%E4%B8%8B%E8%BD%BD-C7000B?style=for-the-badge&logo=huawei&logoColor=white"></a>
+  <a href="https://appgallery.huawei.com/apptest/4ZQHYpe13dG"><img alt="鸿蒙内测 下载" src="https://img.shields.io/badge/%E9%B8%BF%E8%92%99%E5%86%85%E6%B5%8B-%E4%B8%8B%E8%BD%BD-C7000B?style=for-the-badge&logo=huawei&logoColor=white"></a>
 </p>
 
 <p align="center">
@@ -60,10 +58,12 @@
 - 连法有好几条，手机自己挨个试、挑能通的那条：经 relay v2 隧道从公网连回来、同一个 Wi-Fi 下走局域网直连，也能用自建穿透的直连地址、IPv6 直连、TCP 直连和点对点直连。
 - 局域网默认端口是 **51887**，已有配置沿用保存的端口。占用时先重试原端口，仍被占就自动换到可用端口并保存——不看你配了什么、也不看手机是什么版本；只有自己勾了「固定端口」才保留原端口并提示释放占用。公网入口另走插件专属回环入口，不再依赖局域网默认端口；被占时自动绕开，绕不开时面板弹窗给指引。
 - 插件自带的 Cloudflare、frp、ZeroNews 会跟随端口变更自动更新落点（ZeroNews 需官方客户端 4.1.1+，用 `tunnel <id> set-local` 原地改，不重建、不删云端隧道）；外部穿透软件和手填的固定地址由你自己的配置指向，插件改不到，换端口后要到那边同步。
+- 不想让插件替你改 ZeroNews 云端隧道或自动换客户端的话，在本机 `~/.dsh/relay.json` 里加 `"zeroNewsAutoMaintain": false` 再重启：已有隧道沿用它自己的落点，失配时只报错让你自己改，不跑 `set-local`、不预下载新版客户端。缺省为开。
 - 手机与电脑之间不再经过地址目录服务：配对后的心跳、配对二维码与各线路自己的地址直连，APP 换网后靠在线心跳与各线路状态恢复。
 - 配对码与配对策略可选，设备凭据能单独吊销，也能一次全撤。
 - 离线推送随地址目录服务一并停用；电脑在线时任务完成与交互卡提醒仍正常送到手机。
 - 自建中转要配 `TUNNEL_REGISTER_SECRET`（电脑侧填同一个值），否则谁都能把隧道注册成你的实例、顶掉你的连接；中转会在注册回执里告诉电脑有没有校验，`/api/relay/status` 的 `tunnelGuard` 显示 `enforced` / `open` / `unknown`（老中转不发就是 `unknown`）。
+- 公用中转保底开关 `"publicRelayFallback"` 缺省为开（装配会按清单源拉签名清单），但当前签名清单为空、官方公用中转已退役休眠，没有可用的公用线路，别把它当出门在外的保底；不想拉清单也不想连公用中转服务器的话，在 `~/.dsh/relay.json` 里加 `"publicRelayFallback": false` 再重启。
 
 移动 API 只开手机需要的口子（`/api/mobile/v1/*`）—— 不暴露 shell、系统设置与任意文件写入。
 
@@ -226,3 +226,5 @@ npm test
 ## License
 
 MIT，见 [LICENSE](LICENSE)。
+
+> 2026-12-22 修复：统计 worker 读取多帧 zstd 会话日志时逐帧解压（此前 Node 只解首帧 header，事件全丢、按天用量恒空、用量落 history 桶）；修复后账本自动回填。

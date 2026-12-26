@@ -1,3 +1,8 @@
+// 本次改动：公网入口判死的守卫——先停再拉起、重启用完停手写人话、公网通着不许动客户端。
+// 2026-12-18：彻底清理 reset 成功后 configured 要复位；reset 未成功不复位（5008:14985）。
+// 2026-12-15：OSC 8 控制码 + 中文提示里的确认链接要抓得到，交互终端报错不甩 usage 原文。
+// 2026-12-11：自动恢复撞云端僵住（进程活着但没认下）有界停一次再重拉的守卫，含次数上限与 id=23 边界。
+// 2026-12-11：重启后自动恢复卡 login 档要退避重试的守卫（有身份才排，手动点不排）。
 // 2026-12-10：真 runner 假体的 status 按「是否已拉起客户端」报 connected，配合启动后等云端连上的新守卫。
 // 2026-12-07：客户端没在跑时彻底清理仍要成功、不因「没进程可停」抛错（未连接也能重置本机设置）。
 // 2026-12-07：落盘身份两格都空时接管本机客户端，即使没拿到地址也要把身份 + 绑定标记补落盘（notify:false）。
@@ -5,7 +10,7 @@
 // 2026-12-07：面板断开要把 attach 来的客户端交给官方 shutdown 停掉（kill 碰不到外部进程）。
 // 2026-12-05：2603 守卫——建隧道瞬时失败接线层排一次自愈重连；真配额原文仍停手。
 // 2026-11-30：连接前主动探目标回环端口、记判据后原地纠偏（老隧道空判据不再等二次重连）的守卫。
-// 2026-11-29：登录 CLI 显式带可写 --workdir 的守卫；clientLabel / NO_TTY / 链接提取照旧。
+// 2026-11-29：登录 CLI 显式带可写 --workdir 的守卫；clientLabel / 不设 NO_TTY / 链接提取照旧。
 // 2026-11-29：重载窗口静默退出要靠本地判活定时器发现（不打开面板、不跑官方 CLI）的守卫。
 // 2026-11-29：判活改由面板读账号快照触发，去掉 15 秒定时体检的用例。
 // 2026-11-28：退让时端口跟判据走，入口判据翻转就重连，让官方 set-local 原地改老隧道落点。
@@ -208,6 +213,47 @@ test('彻底清理：reset 失败也清插件状态，但把失败如实带回�
   env.cleanup();
 });
 
+test('彻底清理成功后 configured 一并复位，状态不再停在已配置', async () => {
+  // 5008:14985：purge 之后 phase 已 off、身份也清了，configured 却还是 true，面板状态因此不准。
+  let configured = true;
+  const runner = {
+    start: async () => ({ phase: 'off' }),
+    stop: () => ({ phase: 'off', configured }),
+    status: () => ({ phase: 'off', configured }),
+    resetConfigured: () => { configured = false; return { phase: 'off', configured }; },
+  };
+  const env = mountWith(runner, {
+    state: { zeroNewsEnabled: false },
+    purgeLocal: async () => ({ ok: true, reset: { attempted: true, ok: true, error: '' }, cacheRemoved: true, error: '' }),
+  });
+  const result = await env.facade.purge();
+  assert.equal(result.ok, true);
+  const status = env.facade.status();
+  assert.equal(status.phase, 'off');
+  assert.equal(status.configured, false, 'reset 成功、身份已清，configured 必须复位');
+  env.cleanup();
+});
+
+test('彻底清理 reset 未成功时 configured 不复位，别假装身份已清', async () => {
+  let configured = true;
+  let resets = 0;
+  const runner = {
+    start: async () => ({ phase: 'off' }),
+    stop: () => ({ phase: 'off', configured }),
+    status: () => ({ phase: 'off', configured }),
+    resetConfigured: () => { resets += 1; configured = false; return { phase: 'off', configured }; },
+  };
+  const env = mountWith(runner, {
+    state: { zeroNewsEnabled: false },
+    purgeLocal: async () => ({ ok: false, reset: { attempted: true, ok: false, error: 'need admin' }, cacheRemoved: false, error: 'need admin' }),
+  });
+  const result = await env.facade.purge();
+  assert.equal(result.ok, false);
+  assert.equal(resets, 0, 'reset 没成功就不复位');
+  assert.equal(env.facade.status().configured, true);
+  env.cleanup();
+});
+
 test('启动失败会按退避自动重试，连上后把地址写回状态', async () => {
   let calls = 0;
   const starts = [];
@@ -225,6 +271,144 @@ test('启动失败会按退避自动重试，连上后把地址写回状态', as
   assert.ok(starts.length >= 2, '一次失败后会自动再试并连上');
   assert.ok(env.updates.some((p) => p.zeroNewsUrl === 'https://ok.example.com'), '连上后写回隧道地址');
   env.cleanup();
+});
+
+test('重启后自动恢复卡在 login 档：有身份就退避重试，连上后写回地址并停手', async (t) => {
+  // 缺陷 3351：重启后那次自动恢复撞上 runner 读不到登录态（phase=login、没拉客户端），
+  // 旧写法落到 else stopWatcher() 就永久不再重试，手机离线一整夜。
+  let calls = 0;
+  const state = { zeroNewsEnabled: true, zeroNewsUrl: '', zeroNewsBound: true };
+  const runner = {
+    start: async () => {
+      calls += 1;
+      return calls === 1
+        ? { phase: 'login', running: false }
+        : { phase: 'connected', url: 'https://recovered.example.com', running: true };
+    },
+    stop: () => ({ phase: 'off' }),
+    status: () => ({ phase: 'off' }),
+  };
+  const env = mountWith(runner, { state }); // effect 立即自动 start(undefined, true)
+  t.after(env.cleanup);
+  await tick(60);
+  assert.equal(calls, 2, '首次自动恢复撞 login 也要排退避重试，不能卡死不再连');
+  assert.ok(env.updates.some((p) => p.zeroNewsUrl === 'https://recovered.example.com'), '第二次连上后写回域名');
+  await tick(60);
+  assert.equal(calls, 2, '连上就重置退避、不再续拍');
+
+  // 变异证明：抹掉 login 这一档的自动重试分支，首次 login 后就再无动作，守卫转红。
+  const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'zeronews', 'wiring.cjs'), 'utf8');
+  assert.match(source, /automatic === true && getState\(\)\.zeroNewsBound === true && result && result\.phase === 'login'\) \{ stopWatcher\(\); scheduleRetry\(\); \}/,
+    '自动恢复 + 已绑定身份 + login 要排退避重试');
+});
+
+test('自动恢复撞云端僵住：进程活着但没被云端认下时有界停一次再重拉，连上后写回地址', async (t) => {
+  // 缺陷 3336 待拍板 1：client 进程活着（healthz 通）、云端一直没认下，runner 报
+  // phase=error + errorReason=cloud-timeout + retryable=true，常规退避 3s→60s 反复跑同一份僵住的
+  // 进程，永远连不回。旧写法只 scheduleRetry，不停进程 → 卡死。
+  let calls = 0;
+  let stops = 0;
+  const state = { zeroNewsEnabled: true, zeroNewsUrl: '', zeroNewsBound: true };
+  const runner = {
+    start: async () => {
+      calls += 1;
+      return calls === 1
+        ? { phase: 'error', errorReason: 'cloud-timeout', retryable: true, running: true, error: '客户端已启动，但还没被云端认下' }
+        : { phase: 'connected', url: 'https://healed.example.com', running: true };
+    },
+    stop: () => { stops += 1; return { phase: 'off' }; },
+    status: () => ({ phase: 'off' }),
+  };
+  const env = mountWith(runner, { state }); // effect 立即自动 start(undefined, true)
+  t.after(env.cleanup);
+  await tick(60);
+  assert.equal(stops, 1, '僵住时只停一次插件自己那份客户端，再重拉');
+  assert.equal(calls, 2, '停后重拉一次并连上');
+  assert.ok(env.updates.some((p) => p.zeroNewsUrl === 'https://healed.example.com'), '重拉连上后写回域名');
+  await tick(60);
+  assert.equal(stops, 1, '连上后不再停起');
+  assert.equal(calls, 2, '连上后不再续拍');
+});
+
+test('云端一直没认下时停起有上限：只停一次，之后交回常规退避，不无限重拉', async (t) => {
+  let calls = 0;
+  let stops = 0;
+  const state = { zeroNewsEnabled: true, zeroNewsUrl: '', zeroNewsBound: true };
+  const runner = {
+    start: async () => { calls += 1; return { phase: 'error', errorReason: 'cloud-timeout', retryable: true, running: true }; },
+    stop: () => { stops += 1; return { phase: 'off' }; },
+    status: () => ({ phase: 'off' }),
+  };
+  const env = mountWith(runner, { state });
+  t.after(env.cleanup);
+  await tick(120);
+  assert.equal(stops, 1, '不管僵多久只停一次，防止无限停起循环');
+  assert.ok(calls >= 2, '停一次后仍按常规退避继续重试');
+});
+
+test('手动点连接撞云端僵住不主动停起，维持用户手动流程', async () => {
+  let calls = 0;
+  let stops = 0;
+  const state = { zeroNewsEnabled: true, zeroNewsUrl: '', zeroNewsBound: true };
+  const runner = {
+    start: async () => { calls += 1; return { phase: 'error', errorReason: 'cloud-timeout', retryable: true, running: true }; },
+    stop: () => { stops += 1; return { phase: 'off' }; },
+    status: () => ({ phase: 'off' }),
+  };
+  const facade = mountZeroNews({
+    mount: (_name, run) => run(),
+    settings: { update: async () => {} },
+    getState: () => state,
+    control: {}, warn: () => {},
+    ctx: { effect: () => () => {} }, // 不让 mount 自动起连接，这里手动点
+    name: 'test-manual-cloud-stall',
+    portOf: () => 18787,
+    retryBaseMs: 5,
+    runnerFactory: () => runner,
+    ensure: async () => ({ ok: true, path: '/x' }),
+  });
+  await facade.start(); // automatic 默认 false
+  assert.equal(stops, 0, '手动这一拍不主动停插件客户端，用户自己决定下一步');
+  assert.equal(calls, 1, '手动这一拍只跑一次，不主动重拉');
+  await facade.stop(); // 收掉常规退避定时器，别影响后面的用例
+});
+
+test('变异证明：云端僵住自愈只认 runner 的 cloud-timeout + 判活，只调 runner.stop()/重拉，不碰外部进程与云端隧道（id=23）', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'zeronews', 'wiring.cjs'), 'utf8');
+  assert.match(source, /result\.errorReason === 'cloud-timeout' && result\.running === true/, '按 runner 现成原因 + 进程判活认出僵住，不臆造 heuristic');
+  const selfHeal = source.match(/else if \(automatic === true && stalledInCloud && stallRecoveryLeft > 0\) \{([\s\S]*?)\n    \}/);
+  assert.ok(selfHeal, '存在自动恢复路径的有界僵住自愈分支');
+  assert.match(selfHeal[1], /runner\.stop\(\)/, '只停插件自己那份客户端');
+  assert.match(selfHeal[1], /start\(undefined, true\)/, '停后重拉一次');
+  assert.doesNotMatch(selfHeal[1], /execFile|spawnImpl|spawn\(|'add |'delete |'remove |rmSync/, '不扫进程、不删建云端隧道、不碰用户自装的另一份');
+  // 3351 的 login 分支不能放宽：仍须「自动恢复 + 已绑定 + login + 退避」原样在。
+  assert.match(source, /automatic === true && getState\(\)\.zeroNewsBound === true && result && result\.phase === 'login'\) \{ stopWatcher\(\); scheduleRetry\(\); \}/,
+    '3351 login 分支原样保留');
+});
+
+test('手动点连接撞 login 档不自动重试，维持用户手动流程', async () => {
+  let calls = 0;
+  const state = { zeroNewsEnabled: true, zeroNewsUrl: '', zeroNewsBound: true };
+  const runner = {
+    start: async () => { calls += 1; return { phase: 'login', running: false }; },
+    stop: () => ({ phase: 'off' }),
+    status: () => ({ phase: 'off' }),
+  };
+  const facade = mountZeroNews({
+    mount: (_name, run) => run(),
+    settings: { update: async () => {} },
+    getState: () => state,
+    control: {}, warn: () => {},
+    ctx: { effect: () => () => {} }, // 不让 mount 自动起连接，这里手动点
+    name: 'test-manual-login',
+    portOf: () => 18787,
+    retryBaseMs: 5,
+    runnerFactory: () => runner,
+    ensure: async () => ({ ok: true, path: '/x' }),
+  });
+  await facade.start(); // automatic 默认 false
+  await tick(60);
+  assert.equal(calls, 1, '手动流程撞 login 不排队自动重试，用户自己决定下一步');
 });
 
 test('第一次接入：装好客户端后跑 login 并打开确认链接（不再要 token）；身份落盘后算已接好', async () => {
@@ -441,7 +625,7 @@ test('显式断开后不再自动重连', async () => {
   assert.equal(calls, afterCleanup, '清理/断开后不应再有新的重试');
 });
 
-// ── 登录兑换：login 必须留在后台轮询设备码，不能 NO_TTY 秒退、也不能拿到地址就杀 ──
+// ── 登录兑换：login 必须不设 NO_TTY 留在后台轮询设备码，不能秒退、也不能拿到地址就杀 ──
 
 const { EventEmitter } = require('node:events');
 
@@ -482,7 +666,7 @@ function mountLogin(overrides = {}) {
   return { facade, cleanup: () => cleanup && cleanup() };
 }
 
-test('首次登录：按官方 NO_TTY 语义拿到确认地址就打开，登录完成交给状态轮询', async () => {
+test('首次登录：不设 NO_TTY 拿到确认地址就打开，login 进程留着轮询兑换', async () => {
   const records = [];
   const opened = [];
   const { facade, cleanup } = mountLogin({
@@ -494,10 +678,17 @@ test('首次登录：按官方 NO_TTY 语义拿到确认地址就打开，登录
   assert.equal(result.loginPending, true);
   assert.deepEqual(opened, [AGENT_INVITE_URL, 'https://user.zeronews.cc/cli/login?code=abc&client=DSH-mobile'], '先开邀请链接埋归属，再开 login 给出的确认链接');
   assert.equal(records.length, 1, '发起了一次 login');
-  assert.equal(records[0].opts.env.NO_TTY, '1', '按官方规程带 NO_TTY：CLI 只打印确认地址，浏览器由我们打开');
-  assert.equal(records[0].child.killed, false, '拿到地址后先不杀，交给面板轮询状态确认登录');
+  assert.equal(records[0].opts.env.NO_TTY, undefined, 'CLI 4.1.2+ 要求交互终端，设了 NO_TTY 打完地址就秒退、不做兑换');
+  assert.equal(records[0].child.killed, false, '拿到地址后不能杀 login，它要留着轮询兑换');
   cleanup();
-  assert.equal(records[0].child.killed, true, '停止/卸载时把 login 进程收掉');
+  assert.equal(records[0].child.killed, true, '停止/卸载时把仍在轮询的 login 收掉');
+});
+
+test('变异证明：把 NO_TTY=1 加回 login 的 spawn 环境，就违背「进程常驻兑换」的守卫', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'zeronews', 'wiring.cjs'), 'utf8');
+  assert.match(source, /env: \{ \.\.\.process\.env \}\s*\}\);/, 'login 不设 NO_TTY，继承宿主环境留着轮询兑换');
+  const mutated = source.replace('env: { ...process.env }', "env: { ...process.env, NO_TTY: '1' }");
+  assert.doesNotMatch(mutated, /env: \{ \.\.\.process\.env \}\s*\}\);/, '加回 NO_TTY 后守卫必须转红');
 });
 
 test('已登录：login 回 already，准备阶段不开浏览器', async () => {
@@ -551,6 +742,18 @@ test('login 直接撞上客户端数量上限：prepare 把原文翻成可操作
   assert.equal(result.ok, false);
   assert.match(result.error, /名额|控制台|恢复客户端/, '要说明免费套餐一台的名额怎么释放');
   assert.doesNotMatch(result.error, /client count limit/, '不要把英文原文直接甩给用户');
+  cleanup();
+});
+
+test('login 阶段客户端起不来（被系统拦）：prepare 翻成中文可操作提示，不甩英文原文', async () => {
+  const { facade, cleanup } = mountLogin({
+    loginFlow: async () => ({ already: false, url: '', error: 'could not start login: EACCES: An Application Control policy has blocked this file' }),
+    openUrl: async () => true,
+  });
+  const result = await facade.prepare();
+  assert.equal(result.ok, false);
+  assert.match(result.error, /智能应用控制|启动失败|Cloudflare/, '要给出系统拦 / 换快隧道的可操作提示');
+  assert.doesNotMatch(result.error, /could not start login/i, '不要把英文内部串直接甩给用户');
   cleanup();
 });
 
@@ -612,10 +815,60 @@ test('端口失配：清掉状态里的旧地址，配对码整串都不带失�
   assert.ok(!payload.lanUrls.includes('https://stale.example.com'), 'lanUrls 不带失效域名');
   assert.ok(!text.includes('stale.example.com'), '整串二维码原文里都没有那条失效域名');
 
-  // 变异证明：接线层必须按 reason 认出失配，并用 notify:false 只落盘。
+  // 变异证明：接线层必须按「确定性失败」这一档认出失配（端口失配是其中一种），并用 notify:false 只落盘。
+  // 2026-12-18 改判据：早先只认 errorReason === 'port-mismatch'，其余同样 retryable=false 的确定性失败
+  // （配额满 / 另一个身份占端口 / 客户端太旧）会把死地址一直留在状态里。这里钉的是新判据。
   const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'zeronews', 'wiring.cjs'), 'utf8');
-  assert.match(source, /result\.errorReason === 'port-mismatch'/, '要按 reason 认出端口失配');
+  assert.match(source, /result\.phase === 'error' && result\.retryable === false && getState\(\)\.zeroNewsUrl/, '要按确定性失败这一档认领死地址');
   assert.match(source, /zeroNewsUrl: '' \}, \{ notify: false \}/, '清地址要 notify:false，避免通知循环');
+});
+
+test('确定性失败（非端口失配）：也要撤销状态里的 zeroNewsUrl，别让死线路继续进心跳与配对码', async () => {
+  // 典型现场：上一次连上留下了地址，随后一次 start 命中 identity-mismatch / 客户端太旧 / 配额满这类
+  // 确定性失败（retryable=false，不会再自愈重连）。早先只有 port-mismatch 会清地址，其余几种的旧域名
+  // 一直挂在状态里，providerLinesOf 照旧把它报给手机与配对码。
+  const writes = [];
+  let starts = 0;
+  const state = { zeroNewsEnabled: true, zeroNewsUrl: 'https://stale.example.com', zeroNewsBound: true };
+  const runner = {
+    start: async () => {
+      starts += 1;
+      return {
+        phase: 'error',
+        error: '本机有另一个身份的 ZeroNews 客户端占用，请让开端口或用它自己的配置处理',
+        errorReason: 'identity-mismatch',
+        retryable: false,
+      };
+    },
+    stop: () => ({ phase: 'off' }),
+    status: () => ({ phase: 'off' }),
+    checkLocalAlive: async () => ({ phase: 'off' }),
+  };
+  let staleCalls = 0;
+  const facade = mountZeroNews({
+    mount: (_name, run) => run(),
+    settings: {
+      update: async (patch, options) => { writes.push({ patch, options }); Object.assign(state, patch); },
+    },
+    getState: () => state,
+    control: {},
+    warn: () => {},
+    ctx: { effect: () => () => {} },
+    name: 'test-terminal-revoke',
+    portOf: () => 18787,
+    retryBaseMs: 5,
+    runnerFactory: () => runner,
+    ensure: async () => ({ ok: true, path: '/x' }),
+    onRouteStale: () => { staleCalls += 1; },
+  });
+
+  await facade.start();
+  assert.equal(state.zeroNewsUrl, '', '确定性失败之后那条地址一定连不上，必须撤销');
+  assert.ok(writes.some((w) => w.patch.zeroNewsUrl === '' && w.options && w.options.notify === false),
+    '清地址只落盘，别触发一轮重配');
+  assert.equal(staleCalls, 1, '撤销后要让兜底线路重新判一次（回环口被占时的公网入口）');
+  const { providerLinesOf } = require('../lib/relay/provider-lines.cjs');
+  assert.deepEqual(providerLinesOf(state).map((line) => line.url), [], '撤销后不再进心跳 / 配对码');
 });
 
 test('落点端口：判据给出新落点时不再沿用旧隧道端口，让 set-local 去改', () => {
@@ -1250,7 +1503,7 @@ test('变异证明：本地判活定时器只问本机 healthz，断开要撤掉
   assert.doesNotMatch(stripped, /phase === 'connected'\) \{ retryMs = retryBaseMs; deadRecoveryLeft = deadRecoveryMax; startLocalProbe\(\); \}/, '抹掉挂定时器那行守卫必须转红');
 });
 
-test('登录 CLI 显式带可写 --workdir，clientLabel / NO_TTY / 确认链接提取照旧', { timeout: 1000 }, async () => {
+test('登录 CLI 显式带可写 --workdir，clientLabel / 不设 NO_TTY / 确认链接提取照旧', { timeout: 1000 }, async () => {
   const BIN = '/home/u990/.dsh/zeronews-run/zeronews';
   const spawns = [];
   const opened = [];
@@ -1281,7 +1534,7 @@ test('登录 CLI 显式带可写 --workdir，clientLabel / NO_TTY / 确认链接
   assert.equal(spawns[0].bin, BIN);
   assert.deepEqual(spawns[0].args, ['login', '--workdir', path.dirname(BIN), '--client', 'my-client'], 'login 带用户可写的 workdir，clientLabel 照旧');
   assert.notEqual(spawns[0].args[2], '/etc/zeronews');
-  assert.equal(spawns[0].opts.env.NO_TTY, '1', 'NO_TTY 照旧');
+  assert.equal(spawns[0].opts.env.NO_TTY, undefined, '不设 NO_TTY，login 留在后台轮询兑换');
   assert.equal(spawns[0].opts.cwd, path.dirname(BIN), 'cwd 照旧');
   assert.deepEqual(opened, [AGENT_INVITE_URL, 'https://verify.zeronews.cc/abc'], '先邀请链接再确认页照旧');
 });
@@ -1291,6 +1544,36 @@ test('变异证明：login 漏掉 --workdir 时守卫转红', () => {
   assert.match(source, /const args = withWorkDir\(\['login'\], binary\);/, 'login 必须经 withWorkDir 追加参数');
   const mutated = source.replace("const args = withWorkDir(['login'], binary);", "const args = ['login'];");
   assert.doesNotMatch(mutated, /withWorkDir\(\['login'\]/, '抹掉 workdir 后守卫必须转红');
+});
+
+test('OSC 8 控制码 + 中文提示夹着确认链接：仍抓到链接，不把 usage 原文甩给面板', async () => {
+  // 截图场景：新版 CLI 把确认地址包进 OSC 8 超链接并加中文提示，末尾还有
+  // 「login requires an interactive terminal」整段 usage。旧写法只认行首 http，全丢。
+  const noisy = '→ 请点击或复制下面登录 URL 链接，在浏览器中完成客户端的授权认证 '
+    + '\u001b]8;;https://user.zeronews.cc/cli/login?code=abc123\u001b\\'
+    + 'https://user.zeronews.cc/cli/login?code=abc123 \u001b]8;;\u001b\\'
+    + ' Error: login requires an interactive terminal; complete authorization in a Terminal session Usage: zeronews login [flags]';
+  const opened = [];
+  const { facade, cleanup } = mountLogin({
+    spawnImpl: fakeLoginSpawn([], { line: noisy, retain: false }),
+    openUrl: async (url) => { opened.push(url); return true; },
+  });
+  const result = await facade.prepare();
+  assert.equal(result.ok, true, '抓到链接就算接入成功，交给浏览器确认');
+  assert.equal(result.url, 'https://user.zeronews.cc/cli/login?code=abc123', '控制码与中文前缀不影响链接');
+  assert.deepEqual(opened, [AGENT_INVITE_URL, result.url]);
+  cleanup();
+});
+
+test('变异证明：抓链接退回「行首是 http」时守卫转红', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'zeronews', 'wiring.cjs'), 'utf8');
+  const body = source.match(/function firstHttpUrl\(text\) \{([\s\S]*?)\n\}/)[1];
+  const current = new Function('text', body);
+  const noisy = '→ 请点击或复制下面登录 URL 链接 \u001b]8;;https://user.zeronews.cc/cli/login?code=abc123 \u001b\\ Error: login requires an interactive terminal';
+  assert.equal(current(noisy), 'https://user.zeronews.cc/cli/login?code=abc123', '当前写法要从整段里抓到');
+  const reverted = "for (const line of String(text || '').split(/\\r?\\n/)) { const trimmed = line.trim(); if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) return trimmed; } return '';";
+  const old = new Function('text', reverted);
+  assert.equal(old(noisy), '', '旧写法抓不到，证明这条守卫不是摆设');
 });
 
 // ── 反馈 2603：接线上瞬时失败要排一次自愈重连，真配额错误不排 ──────────────────────
@@ -1534,4 +1817,110 @@ test('端口失配清掉旧地址后观察器停下，不会把失效域名写�
   await tick(50);
   assert.equal(state.zeroNewsUrl, '', '观察器不能把刚清掉的失效域名写回来');
   assert.equal(reads, readsAtMismatch, '失配后不再轮询');
+});
+
+/**
+ * 公网入口不可达的假体：本地判活由用例决定报什么，start/stop 只记账。
+ * `alive` 是函数，每次本地判活调一次，方便「第一次打不通、重启后就通」。
+ */
+function publicDeadMount(t, { state, alive, options = {} }) {
+  const events = [];
+  const writes = [];
+  let phase = 'connected';
+  const runner = {
+    start: async () => { events.push('start'); phase = 'connected'; return { phase: 'connected', url: 'https://zn.example.com' }; },
+    stop: () => { events.push('stop'); phase = 'off'; return { phase: 'off' }; },
+    status: () => ({
+      phase,
+      url: phase === 'connected' ? 'https://zn.example.com' : '',
+      errorReason: phase === 'error' ? 'public-dead' : '',
+      retryable: phase === 'error',
+    }),
+    checkLocalAlive: async () => {
+      const result = alive();
+      phase = result.phase;
+      return result;
+    },
+  };
+  let cleanup = null;
+  const ctx = { effect: (fn) => { cleanup = fn(); return () => {}; } };
+  const facade = mountZeroNews({
+    mount: (_name, run) => run(),
+    settings: { update: async (patch, opts) => { writes.push({ patch, opts }); Object.assign(state, patch); } },
+    getState: () => state,
+    control: {}, warn: () => {}, ctx,
+    name: 'test-public-dead',
+    portOf: () => 18787,
+    localProbeMs: 5,
+    retryBaseMs: 5,
+    readEndpoints: async () => ({ ok: false, urls: [], available: false, error: '' }),
+    runnerFactory: () => runner,
+    ensure: async () => ({ ok: true, path: '/x' }),
+    ...options,
+  });
+  t.after(() => { if (cleanup) cleanup(); });
+  return { facade, events, writes };
+}
+
+test('公网打不开：标 unhealthy、清死链，并先停客户端再拉起（不是只重跑 start 附着回去）', async (t) => {
+  const state = { zeroNewsEnabled: true, zeroNewsUrl: 'https://dead.example.com' };
+  let probes = 0;
+  const { events, writes } = publicDeadMount(t, {
+    state,
+    alive: () => {
+      probes += 1;
+      return probes === 1
+        ? { phase: 'error', errorReason: 'public-dead', retryable: true, error: 'ZeroNews 客户端显示已连接，但公网地址打不开' }
+        : { phase: 'connected', publicReachable: true };
+    },
+  });
+  await tick(50);
+  assert.equal(probes >= 2, true, '重启前发现打不开，重启后重新探测');
+  assert.ok(events.includes('stop'), '必须先停掉客户端，只重跑 start 会 attach 回同一个进程');
+  const stopAt = events.indexOf('stop');
+  const restartStart = events.indexOf('start', stopAt);
+  assert.ok(stopAt >= 0 && restartStart > stopAt, '停之后要重新拉起');
+  assert.equal(events.filter((e) => e === 'stop').length, 1, '公网通了就不再多停一次');
+  assert.ok(writes.some((w) => w.patch.zeroNewsUrl === '' && w.opts && w.opts.notify === false),
+    '打不开的地址要从状态里清掉，别让手机 / 配对码继续拿到死链');
+  assert.equal(state.zeroNewsUrl, 'https://zn.example.com', '重启连上后写回当前地址');
+});
+
+test('公网持续打不开：重启用完就停手，写人话且不再无限重启', async (t) => {
+  const state = { zeroNewsEnabled: true, zeroNewsUrl: 'https://dead.example.com' };
+  const { facade, events } = publicDeadMount(t, {
+    state,
+    options: { publicRecoveryMax: 2 },
+    alive: () => ({ phase: 'error', errorReason: 'public-dead', retryable: true, error: '公网地址打不开，正在重启客户端重试' }),
+  });
+  await tick(120);
+  assert.equal(events.filter((e) => e === 'stop').length, 2, '最多按额度重启 2 次');
+  const final = facade.status();
+  assert.equal(final.errorReason, 'public-dead-final');
+  assert.equal(final.retryable, false, '停手后不再排自动重试');
+  assert.match(final.error, /已停止自动重启/, '要写一条明确人话');
+  assert.match(final.error, /ZeroNews 控制台|重新接入/, '人话里给出下一步');
+  const stopsAfter = events.filter((e) => e === 'stop').length;
+  await tick(80);
+  assert.equal(events.filter((e) => e === 'stop').length, stopsAfter, '停手之后不再重启');
+});
+
+test('公网探通：不重启，维持已连接', async (t) => {
+  const state = { zeroNewsEnabled: true, zeroNewsUrl: 'https://zn.example.com' };
+  const { events } = publicDeadMount(t, {
+    state,
+    alive: () => ({ phase: 'connected', publicReachable: true }),
+  });
+  await tick(50);
+  assert.equal(events.filter((e) => e === 'stop').length, 0, '公网通着就不许动客户端');
+  assert.equal(events.filter((e) => e === 'start').length, 1, '只有挂载时那一次连接');
+});
+
+test('变异证明：公网判死接有界重启，重启时先 stop 再 start，用完写人话', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'zeronews', 'wiring.cjs'), 'utf8');
+  assert.match(source, /result\.errorReason === 'public-dead'\) \{[\s\S]*?schedulePublicRecovery\(\)/, '判死要接有界重启');
+  assert.match(source, /if \(restartNow\) \{ stopWatcher\(\); runner\.stop\(\); \}/, '重启必须真的停客户端，不能只重跑 start');
+  assert.match(source, /已停止自动重启/, '额度用完要留一条人话');
+  const stripped = source.replace('if (restartNow) { stopWatcher(); runner.stop(); }', '');
+  assert.doesNotMatch(stripped, /if \(restartNow\) \{ stopWatcher\(\); runner\.stop\(\); \}/, '抹掉重启那行守卫必须转红');
 });

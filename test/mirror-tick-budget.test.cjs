@@ -1,4 +1,6 @@
 // 清单独立先推；慢正文、重试与迟到确认共用真实调度行为及内存变异断言。
+// 2026-12-15：清单行改由摘要帧维护，会话事件不再触发整份目录重扫；清单推进改由摘要帧验证，
+// 写后回源、5 秒兜底与 ACK 顺序不变。
 'use strict';
 
 /**
@@ -31,6 +33,8 @@ const { createSessionSignal } = require('../lib/shared/session-signal.js');
 
 const { createMirrorPusher } = require('../lib/mirror/pusher.cjs');
 const { MIRROR_SNAPSHOT_TTL_MS } = require('../lib/mirror-snapshot.cjs');
+const { recordLastTurn, PROCESS_STARTED_AT } = require('../lib/mobile/session-last-turn.js');
+const { markDeviceRead } = require('../lib/mobile/session-cache.js');
 
 const PLUGIN_ROOT = path.join(__dirname, '..');
 
@@ -210,26 +214,28 @@ test('清单与工作区都没变时，500ms tick 不再重建冷会话快照', 
   });
 });
 
-test('宿主说变了（会话事件）就必须在下一轮（500ms 内）重建并重推：新鲜度契约不能被节流打破', async () => {
+test('摘要帧更新投影，下一轮（500ms 内）就重推清单：新鲜度契约不能被节流打破', async () => {
   await withPusher(async ({ h, calls, pushed, state }) => {
     h.tick();
     await flush();
-    const before = { rebuilds: rebuilds(calls), pushes: pushed.length };
+    const before = { list: callsOf(calls, 'sessions.list'), pushes: pushed.length };
 
-    // 跑着的会话收到新消息：宿主会发一帧会话事件，清单与正文都该更新。
-    // 「变没变」现在由事件流说了算 —— 没有这一帧时 tick 不会再每轮盲目重扫目录。
-    state.items[0] = mkItem({ sessionId: 'session-run', title: '跑着的会话', running: true, updatedAt: Date.now() + 1000 });
-    state.emit({ payload: { type: 'session/event', sessionId: 'session-run', event: { type: 'turn/start' } } });
+    // 2026-12-15：清单行改由摘要帧维护，会话事件不再触发整份目录重扫（旧宿主靠 5 秒兜底）。
+    // 变化通过摘要帧到达投影，下一拍 tick 必须把这行推上去，且不向宿主重扫会话目录。
+    const next = mkItem({ sessionId: 'session-run', title: '摘要帧改名', running: true, updatedAt: Date.now() + 1000 });
+    state.items[0] = next;
+    state.emit({ payload: { type: 'session/summary', summary: next } });
     await flush();
     h.tick();
     await flush();
 
-    assert.ok(rebuilds(calls) > before.rebuilds, '清单变了却没重建会话正文');
-    assert.ok(pushed.length > before.pushes, '清单变了却没有在 500ms 内把新镜像推进中转');
+    assert.equal(callsOf(calls, 'sessions.list'), before.list, '摘要帧已更新投影，清单推送不许再整份重扫宿主');
+    assert.ok(pushed.length > before.pushes, '摘要帧带来的清单变化没有在 500ms 内推进中转');
     const listOnly = pushed.slice(before.pushes).filter(payload => Object.keys(payload.messages).length === 0);
     assert.equal(listOnly.length, 1, '清单独立推进只应新增一份，正文另行补齐');
     const last = pushed[pushed.length - 1];
     assert.equal(last.kind, 'sync');
+    assert.ok(last.sessions.items.some(row => row.sessionId === 'session-run' && row.title === '摘要帧改名'), '推上去的清单必须带上摘要帧的新标题');
     assert.ok(last.sessions && typeof last.sessions.revision === 'string' && last.sessions.revision.length > 0, '推送体必须带清单 revision');
   });
 });
@@ -399,7 +405,7 @@ test('同会话事件正文未结束时，projection仍在下一tick推进清单
   await assertEventBeforeBody();
 });
 
-test('清单读取途中收到的新事件不会被旧在途list合流吞掉', async () => {
+test('清单读取途中收到的新变化不会被旧在途list合流吞掉', async () => {
   await withPusher(async ({ h, state, pushed, ctx }) => {
     const originalList = ctx.apiProxy.sessions.list;
     const reading = gate();
@@ -410,8 +416,11 @@ test('清单读取途中收到的新事件不会被旧在途list合流吞掉', a
       return snapshot;
     };
     try {
+      // 2026-12-15：会话事件不再触发清单重建；用让投影失效的摘要帧 + 一次 tick 起这一趟读。
       state.items = [...state.items, mkItem({ sessionId: 'during-first-read', title: '先建', running: true, updatedAt: Date.now() })];
-      state.emit({ payload: { type: 'session/projection', sessionId: 'session-run', values: {} } });
+      state.emit({ payload: { type: 'session/summary', summary: { sessionId: 'session-run', archived: true } } });
+      await flush();
+      h.tick();
       await flush();
       assert.equal(started, true);
       state.items = [...state.items, mkItem({ sessionId: 'during-held-read', title: '读途中再建', running: true, updatedAt: Date.now() })];
@@ -459,7 +468,7 @@ test('工作区单独变化也独立推送且不重复发清单', async () => {
 });
 
 async function assertAckOrder(create = createMirrorPusher) {
-  await withPusher(async ({ h, state, pushed, sidecar, listSignal }) => {
+  await withPusher(async ({ h, state, pushed, sidecar, listSignal, pusher }) => {
     const oldAck = gate();
     const previous = listSignal.snapshot().revision;
     let held = false;
@@ -470,7 +479,10 @@ async function assertAckOrder(create = createMirrorPusher) {
       assert.equal(held, true);
       assert.equal(listSignal.snapshot().revision, previous, 'HTTP确认前不能广播新版本');
       state.items = [...state.items, mkItem({ sessionId: 'second', title: '后建', running: true, updatedAt: Date.now() })];
-      state.emit({ payload: { type: 'session/event', sessionId: 'second', event: { type: 'turn/start' } } });
+      // 清单行由摘要帧更新投影；这里直接走事件驱动的会话推送，制造与旧确认并发的第二次清单推送。
+      state.emit({ payload: { type: 'session/summary', summary: state.items[state.items.length - 1] } });
+      await flush();
+      void pusher.pushSessionImmediately('second');
       await flush();
       const revision = pushed.at(-1).sessions.revision;
       assert.notEqual(revision, previous);
@@ -492,7 +504,16 @@ test('清单等待ACK时不提前广播，迟到旧ACK不使信号倒退', async
 
 test('到期定向重试正文未结束时，后续清单tick仍推进', async () => {
   await withPusher(async ({ h, state, pushed, sidecar, pusher }) => {
-    state.items[0] = { ...state.items[0], updatedAt: state.items[0].updatedAt + 1 };
+    // 指纹只算稳定字段：光动更新时间不算新清单，标题一起换才推进 revision。
+    const next = {
+      ...state.items[0],
+      updatedAt: state.items[0].updatedAt + 1,
+      projections: { values: { ...state.items[0].projections.values, title: '会话运行中（已更新）' } },
+    };
+    state.items[0] = next;
+    // 清单行由摘要帧更新投影，事件正文推送才拿得到新的版本号去尝试发送。
+    state.emit({ payload: { type: 'session/summary', summary: next } });
+    await flush();
     sidecar.fail = true;
     await pusher.pushSessionImmediately('session-run');
     const [failure] = pusher.getPushFailures();
@@ -524,14 +545,21 @@ test('变异：正文重新占住清单轮次会被同一新会话断言拒绝',
 });
 
 test('变异：正文不换挂最新清单会被同一版本断言拒绝', async () => {
-  const create = pusherWithMutation('if (latestLists) payload = { ...payload, ...latestLists.payload };', "if (latestLists && !payload.sessions) payload = { ...payload, ...latestLists.payload };");
+  const create = pusherWithMutation(
+    `    if (latestLists) {
+      payload = { ...payload, ...latestLists.payload, ...(currentSessions ? { sessions: currentSessions } : {}) };
+    }`,
+    `    if (latestLists && !payload.sessions) {
+      payload = { ...payload, ...latestLists.payload };
+    }`,
+  );
   await assert.rejects(() => assertListBeforeBody(create), { code: 'ERR_ASSERTION' });
 });
 
 test('变异：旧ACK重新推进信号会被同一确认顺序断言拒绝', async () => {
-  const create = pusherWithMutation(`    if (sendEpoch < mirrorSettledEpoch || (lists && (
-      sessionsRevisionOf(lists.payload.sessions) !== sessionsRevisionOf(latestLists?.payload.sessions)
-      || lists.payload.workspaces.revision !== latestLists?.payload.workspaces.revision
+  const create = pusherWithMutation(`    if (sendEpoch < mirrorSettledEpoch || (lists.sessions && (
+      sessionsRevisionOf(lists.sessions) !== sessionsRevisionOf(currentSessionsBody())
+      || (lists.workspaces && lists.workspaces.revision !== latestLists?.payload.workspaces.revision)
     ))) {`, '    if (false) {');
   await assert.rejects(() => assertAckOrder(create), { code: 'ERR_ASSERTION' });
 });
@@ -622,4 +650,125 @@ test('轮转间隔必须明显小于 sidecar 镜像快照的 TTL，且不能压�
   assert.ok(rotate >= 1000, `轮转间隔 ${rotate}ms 太短，等于没节流`);
   // 500ms 的 tick 本身是新鲜度契约（清单指纹靠它发现变化）：不许被顺手改掉。
   assert.match(pusherSrc, /const BG_TICK_INTERVAL_MS = 500;/, '500ms 的 tick 是 App「最多旧 500ms」新鲜度契约的基础，不能改');
+});
+
+// 2026-12-15：摘要帧更新投影内容不让宿主整份重建时间前移，后台 5 秒兜底仍要回源；
+// 慢正文期间清单失效时，发送前按当前投影重取，失效就放弃本轮，不能把旧清单写回镜像。
+test('持续摘要帧不延后后台5秒宿主重建兜底', async () => {
+  await withPusher(async ({ h, calls, state }) => {
+    h.tick();
+    await flush();
+    const baseline = callsOf(calls, 'sessions.list');
+    const realNow = Date.now;
+    const start = realNow();
+    try {
+      for (let i = 1; i <= 9; i += 1) {
+        Date.now = () => start + i * 500;
+        const next = { ...state.items[0], updatedAt: Date.now() + 1000, running: true };
+        state.items[0] = next;
+        state.emit({ payload: { type: 'session/summary', summary: next } });
+        await flush();
+        h.tick();
+        await flush();
+      }
+      assert.equal(callsOf(calls, 'sessions.list'), baseline, '5秒窗内摘要帧维持的内容不该触发宿主整份扫描');
+      Date.now = () => start + 5100;
+      h.tick();
+      await flush();
+      assert.equal(callsOf(calls, 'sessions.list'), baseline + 1, '摘要帧不能把宿主重建时间前移，5秒兜底仍须回源');
+    } finally { Date.now = realNow; }
+  });
+});
+
+async function lateBodyInvalidationContract() {
+  await withPusher(async ({ h, state, pushed, pusher }) => {
+    const originalBuild = mobileSessions.buildMirrorWarmSnapshots;
+    const body = gate();
+    let started = false;
+    mobileSessions.buildMirrorWarmSnapshots = async (...args) => {
+      if (args[2] === 'session-run') { started = true; await body.pending; }
+      return originalBuild(...args);
+    };
+    try {
+      await flush();
+      const task = pusher.pushSessionImmediately('session-run');
+      await flush();
+      assert.equal(started, true, '应当真的挂住慢正文构建');
+      // 慢正文期间这条会话被删除：摘要帧判删让全局投影失效。
+      state.items = state.items.filter((s) => s.sessionId !== 'session-run');
+      state.emit({ payload: { type: 'session/summary', summary: { sessionId: 'session-run', archived: true } } });
+      await flush();
+      const before = pushed.length;
+      body.release();
+      await task;
+      await flush();
+      const stale = pushed.slice(before).filter((payload) =>
+        payload.sessions && payload.sessions.items.some((row) => row.sessionId === 'session-run'));
+      assert.equal(stale.length, 0, '投影失效后不得把旧清单写回镜像，让已删会话短暂复活');
+      assert.equal(pushed.length, before, '失效后本轮直接放弃，不发送旧载荷');
+      h.tick();
+      await flush();
+      assert.ok(pushed.length > before, '下一 tick 必须重试并推送当前清单');
+      assert.equal(pushed.at(-1).sessions.items.some((row) => row.sessionId === 'session-run'), false);
+    } finally {
+      body.release();
+      mobileSessions.buildMirrorWarmSnapshots = originalBuild;
+      await flush();
+    }
+  });
+}
+
+test('慢正文期间清单失效不把旧载荷写回镜像，下一tick重试', async () => {
+  await lateBodyInvalidationContract();
+});
+
+// 2026-12-15：镜像清单是全局一份、给所有设备读，不能再带按「legacy 设备」算出来的
+// completed / lastTurnError；failedTurns 与事实按设备无关水位 + 最近成功 + 本进程起点过滤。
+// HTTP 直连仍按调用设备下发完成 / 失败提醒。
+test('镜像体不带按设备字段，legacy 水位不影响镜像体；HTTP 直连仍按设备', async () => {
+  await withPusher(async ({ h, pushed, ctx, state }) => {
+    const sid = 'session-run';
+    const failedAt = Date.now() + 1_000;
+    recordLastTurn(ctx, sid, { turn: 7, endedAt: failedAt, status: 'failed', code: 'E7', message: '炸了' });
+    h.tick();
+    await flush();
+    const mirror = pushed.at(-1).sessions;
+    const row = mirror.items.find((item) => item.sessionId === sid);
+    assert.equal('completed' in row, false, '镜像体不允许带按设备的 completed');
+    assert.equal('lastTurnError' in row, false, '镜像体不允许带按设备的 lastTurnError');
+    assert.deepEqual(row.lastTurn.failedTurns.map((item) => item.turn), [7], '镜像体仍带失败账');
+
+    // 推进 legacy 设备水位：镜像体是设备无关的，失败账照旧在；HTTP legacy 直连则被压掉。
+    markDeviceRead(ctx, 'legacy', sid, failedAt + 500);
+    const freshMirror = (await mobileSessions.buildSessionsResponse(
+      ctx, 'legacy', undefined, false, false, null, { mirror: true },
+    )).body.items.find((item) => item.sessionId === sid);
+    assert.deepEqual(freshMirror.lastTurn.failedTurns.map((item) => item.turn), [7]);
+    assert.equal('completed' in freshMirror, false);
+    const legacyHttp = (await mobileSessions.buildSessionsResponse(ctx, 'legacy')).body.items
+      .find((item) => item.sessionId === sid);
+    assert.equal(legacyHttp.completed, false);
+    assert.equal(legacyHttp.lastTurnError, undefined);
+    assert.equal(legacyHttp.lastTurn.failedTurns, undefined, 'HTTP 直连按 legacy 本机水位压掉失败账');
+    const otherHttp = (await mobileSessions.buildSessionsResponse(ctx, 'phone-b')).body.items
+      .find((item) => item.sessionId === sid);
+    assert.equal(otherHttp.lastTurnError.code, 'E7', '另一台设备的 HTTP 直连仍拿到失败提醒');
+    assert.deepEqual(otherHttp.lastTurn.failedTurns.map((item) => item.turn), [7]);
+    assert.equal('completed' in otherHttp, true);
+
+    // 最近成功收尾压掉更早失败账；进程起点之前的失败也不进镜像体。
+    const oldSid = 'session-prestart';
+    state.items.push(mkItem({ sessionId: oldSid, title: '旧失败', running: false, updatedAt: 1_000 }));
+    recordLastTurn(ctx, oldSid, { turn: 2, endedAt: PROCESS_STARTED_AT - 10, status: 'failed', code: 'EOLD' });
+    recordLastTurn(ctx, sid, { turn: 8, endedAt: failedAt + 2_000, status: 'completed' });
+    const after = (await mobileSessions.buildSessionsResponse(
+      ctx, 'legacy', undefined, false, false, null, { mirror: true },
+    )).body;
+    const afterRow = after.items.find((item) => item.sessionId === sid);
+    assert.equal(afterRow.lastTurn.failedTurns, undefined, '成功收尾后镜像体不再带更早失败账');
+    const oldRow = after.items.find((item) => item.sessionId === oldSid);
+    assert.equal(oldRow.lastTurn.failedTurns, undefined, '进程起点之前的失败不进镜像体');
+    assert.equal('completed' in oldRow, false);
+    assert.equal('lastTurnError' in oldRow, false);
+  });
 });

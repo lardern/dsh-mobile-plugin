@@ -1,6 +1,8 @@
 // 本地远程网页网关的真实 HTTP、流式上传、SSE 与 WebSocket 边界。
 // 壳会话的专属标记只留在本机，页面脚本按会话分发，不进转发请求。
 // 2026-11-24：本机端口跨打开稳定、静态资源按上游缓存头缓存都由这里钉住。
+// 2026-12-15：上游只连不回时转发首字节超时回 502；首字节到了的慢响应不被误杀。
+// 2026-12-15：远端首页探测只认非空 text/html 并带出标题，非网页 / 卡住都不认。
 'use strict';
 
 const test = require('node:test');
@@ -26,7 +28,7 @@ function request(url, { method = 'GET', headers = {}, body } = {}) {
   });
 }
 
-async function fixture(t) {
+async function fixture(t, home) {
   const state = { requests: [], auth: 0, failedPosts: 0, uploadChunks: 0, renewals: [], dials: 0 };
   const token = 'remote-launch-secret';
   const cookie = 'dsh_browser=version1-secret';
@@ -56,6 +58,17 @@ async function fixture(t) {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       res.flushHeaders(); res.write('data: ready\n\n'); return;
     }
+    if (url.pathname === '/silent') {
+      // 连上但不给响应头：模拟隧道已 prime 成功、上游卡住不回，用于首字节超时。
+      req.resume(); return;
+    }
+    if (url.pathname === '/slow') {
+      // 首字节早就到了，body 慢慢给：超时只管首字节，不能误杀长响应。
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+      res.flushHeaders();
+      setTimeout(() => res.end('slow body'), 300);
+      return;
+    }
     if (url.pathname === '/html') {
       const body = '<!doctype html><html><head><title>remote</title></head><body>remote body</body></html>';
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': Buffer.byteLength(body) });
@@ -68,8 +81,12 @@ async function fixture(t) {
     if (url.pathname === '/redirect') {
       res.writeHead(303, { location: `http://127.0.0.1:${server.address().port}/?token=${token}` }); res.end(); return;
     }
-    res.writeHead(url.pathname.startsWith('/__remote') ? 404 : 200, { 'set-cookie': `${cookie}; Path=/`, 'x-dsh-device-credential': 'hidden' });
-    res.end(url.pathname === '/' ? 'remote webpage' : 'ok');
+    if (url.pathname === '/' && home && home.silent) { req.resume(); return; }
+    res.writeHead(url.pathname.startsWith('/__remote') ? 404 : 200, {
+      'set-cookie': `${cookie}; Path=/`, 'x-dsh-device-credential': 'hidden',
+      ...(url.pathname === '/' && home ? home.headers || {} : {}),
+    });
+    res.end(url.pathname === '/' ? (home ? home.body : 'remote webpage') : 'ok');
   });
   server.on('connection', (socket) => { sockets.add(socket); socket.on('error', () => {}); socket.once('close', () => sockets.delete(socket)); });
   const wss = new WebSocketServer({ noServer: true });
@@ -186,6 +203,61 @@ test('上传保持分块，POST失败只发一次，网页没有本地续期接�
   const before = g.local.expiresAt();
   assert.equal((await request(`${g.origin}/__remote/renew`, { method: 'POST', headers: headers(g) })).status, 404);
   assert.equal(g.local.expiresAt(), before);
+});
+
+test('上游连上却不回响应头时按超时回502，不让桌面壳永久白屏', async (t) => {
+  const f = await fixture(t);
+  const g = await f.gateway({ forwardTimeoutMs: 120 });
+  const started = Date.now();
+  const res = await request(`${g.origin}/silent`, { headers: headers(g) });
+  assert.equal(res.status, 502);
+  assert.match(res.body, /远程连接暂时不可用/);
+  assert.ok(Date.now() - started < 3000, '超时后应立即回包，不能一直挂住');
+});
+
+test('首字节已到的慢响应不被转发超时误杀', async (t) => {
+  const f = await fixture(t);
+  const g = await f.gateway({ forwardTimeoutMs: 120 });
+  const res = await request(`${g.origin}/slow`, { headers: headers(g) });
+  assert.equal(res.status, 200);
+  assert.equal(res.body, 'slow body');
+});
+
+test('远端首页探测只认非空 HTML，带出页面标题且不消耗一次性入口票', async (t) => {
+  const html = '<!doctype html><html><head><title>远端电脑标题</title></head><body>hello</body></html>';
+  const f = await fixture(t, { body: html, headers: { 'content-type': 'text/html; charset=utf-8' } });
+  const local = createLocalGateway({ connect: f.connect });
+  t.after(() => local.close());
+  const opened = await local.start();
+  const probed = await local.probe();
+  assert.deepEqual(probed, { ok: true, title: '远端电脑标题' });
+  assert.equal(f.state.auth, 1, '探测完成远端认证');
+  const boot = await request(opened.url, { headers: {
+    'sec-fetch-site': 'same-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document',
+  } });
+  assert.equal(boot.status, 303, '探测没吃掉一次性入口票，壳仍能用它打开');
+});
+
+test('远端首页没有标题也仍认有页面，空内容与非网页都不认', async (t) => {
+  const noTitle = await fixture(t, { body: '<!doctype html><html><body>body only</body></html>', headers: { 'content-type': 'text/html' } });
+  const a = await noTitle.gateway();
+  assert.deepEqual(await a.local.probe(), { ok: true, title: '' });
+
+  const plain = await fixture(t);
+  const b = await plain.gateway();
+  assert.deepEqual(await b.local.probe(), { ok: false, title: '' }, '没有 text/html 头不算页面');
+
+  const empty = await fixture(t, { body: '   ', headers: { 'content-type': 'text/html' } });
+  const c = await empty.gateway();
+  assert.deepEqual(await c.local.probe(), { ok: false, title: '' }, '空白 HTML 不算页面');
+});
+
+test('远端首页卡住时探测按转发超时回 ok:false，不挂住启动链路', async (t) => {
+  const f = await fixture(t, { silent: true });
+  const g = await f.gateway({ forwardTimeoutMs: 120 });
+  const started = Date.now();
+  assert.deepEqual(await g.local.probe(), { ok: false, title: '' });
+  assert.ok(Date.now() - started < 3000, '超时后应立即回，不能拖住 open-shell');
 });
 
 test('WebSocket握手和字节双向透传，关闭立即断开', async (t) => {

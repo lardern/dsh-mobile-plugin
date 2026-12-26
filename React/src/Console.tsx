@@ -1,3 +1,6 @@
+// 2026-12-24：服务商线路状态变化时同时重取配对快照，放大弹窗可用档与实时控制面一致。
+// 2026-12-21：刷新二维码与重取配对信息同拍重取地址库，放大弹窗能把新填的入口并回勾选。
+// 2026-12-15：一键搭建网络入口移到外壳右下角，顶栏不再放它；顶栏「语音输入」文字按钮换成话筒图标按钮，保留原 aria-label / title。
 // 2026-12-09：顶栏中间那块空区放 ModelGo 入口（合作卡的缩略版），点开直接去注册页。
 // 2026-12-03：撤掉群码入口，顶栏这一排只剩 Star 与赞助两颗。
 // 2026-11-29：端口设置入口挪到连接卡局域网端口那行的图标按钮，顶栏文字按钮撤掉。
@@ -96,6 +99,25 @@ const STATUS_PHASE_OFFSET_MS = 1500;
  * 让它排到首屏出来之后，打开那一下就不会被它拖住。
  */
 const AFTER_FIRST_PAINT_MS = 600;
+
+/** 顶栏语音入口：话筒图标，与同一排日夜 / 窗口操作按钮保持同样的描边风格。 */
+function VoiceIcon() {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="9" y="2" width="6" height="12" rx="3" />
+      <path d="M5 10a7 7 0 0 0 14 0" />
+      <path d="M12 17v4" />
+    </svg>
+  )
+}
 
 export function Console() {
   const [status, setStatus] = useState<StatusView | null>(null)
@@ -394,7 +416,12 @@ export function Console() {
   const refreshQr = () =>
     act('pairing', async () => {
       const next = await apiPost<StatusView>('/api/relay/regenerate')
-      const info = await apiGet<PairingInfo>('/api/relay/pairing')
+      // 地址库与配对信息同拍重取：用户可能刚填好一条 TCP 直连，面板得先知道它存在，
+      // 放大弹窗才能把这条新入口并回勾选。
+      const [info] = await Promise.all([
+        apiGet<PairingInfo>('/api/relay/pairing'),
+        loadAddresses(),
+      ])
       setPairing(info)
       setPairingError('')
       setStatus(next)
@@ -439,9 +466,16 @@ export function Console() {
               2026-11-26 用户要求：原先这排的重启 / 检查更新 / 收件箱三颗撤掉，功能逻辑不动。 */}
           <LanguageMenu />
           <ConsoleThemeToggle />
-          {/* 2026-11-29 用户要求：语音输入单独一页，从顶栏这颗文字按钮进，不再挤在首页卡片里。 */}
-          <Button variant="ghost" size="sm" disabled={busy !== ''} onClick={() => showPage('voice')}>
-            {t('panel.voice.entry')}
+          {/* 2026-11-29 用户要求：语音输入单独一页，从顶栏这颗按钮进，不再挤在首页卡片里。 */}
+          <Button
+            variant="ghost"
+            size="icon-md"
+            disabled={busy !== ''}
+            aria-label={t('panel.voice.entry')}
+            title={t('panel.voice.entry')}
+            onClick={() => showPage('voice')}
+          >
+            <VoiceIcon />
           </Button>
           {/* 内嵌窗的窗口操作（浏览器打开 / 关闭）画在页面里，动作交回外壳执行。 */}
           <PanelWindowActions />
@@ -478,10 +512,11 @@ export function Console() {
                 bare
                 status={status}
                 pairing={pairing}
+                addresses={addresses}
                 busy={busy}
                 error={pairingError}
                 onRetryPairing={() => void loadPairing()}
-                onRefreshQr={() => void refreshQr()}
+                onRefreshQr={refreshQr}
                 onChangePolicy={(policy) => void savePolicy(policy)}
                 onToggleRemote={(enabled) => void toggle(enabled)}
               />
@@ -519,7 +554,7 @@ export function Console() {
             busy={busy}
             onSave={(patch) => void saveConfig(patch)}
             onSavePreferred={(address) => void savePreferredLanAddress(address)}
-            onProviderChanged={() => void loadStatus()}
+            onProviderChanged={() => { void loadStatus(); void loadPairing() }}
             onOpenProvider={openProvider}
           />
         </div>

@@ -1,3 +1,5 @@
+// 2026-12-19：eth0 的宿主网卡判据可注入（`opts.isHostNic`），补「有 device 链接放行 / 无则清空」两条，CI 不读真 sysfs。
+// 2026-12-14（反馈 3616）：代理客户端自建命名的 TUN（Wintun 的 vgate0）不进局域网候选，物理网卡不误伤。
 // 2026-12-10（反馈 3197）：host 网络容器能看到宿主真实网卡，私网候选保留（bridge0 进清单）；桥接容器（仅 lo+eth0）仍为空。
 // 2026-12-06（反馈 2832）：热点私网 + 真公网时两份候选都在、LAN 在前，公网兜底不误标 lan。
 // 2026-12-06（反馈 2820）：ZodAccess-TUN 这类带厂商前缀的 TUN 网卡不进候选，物理网卡名不误伤。
@@ -250,6 +252,20 @@ test('反馈 2820：带厂商前缀的 TUN/tap 网卡不进候选，物理网卡
   assert.equal(lanUrls(18787, host).includes('http://172.19.0.1:18787'), false)
   // 物理网卡 / 互联网共享 / 真实 LAN 桥一个都不许被认成 TUN。
   for (const name of ['en0', 'eth0', 'Ethernet', 'Wi-Fi', 'bridge100', 'ap1', 'br-lan', 'wlan0', 'enp3s0']) {
+    assert.equal(isVpnInterface(name), false, name)
+  }
+})
+
+test('反馈 3616：代理 TUN（vgate0）不进局域网候选，物理网卡一个都不误伤', () => {
+  // Wintun 给代理软件建的网卡叫 `vgate0`：不以 tun/tap 开头，名字里也没有 tun/tap 这一段，
+  // 挂的 172.30/16 fake-IP 会跟着地址判据进 lanUrls。手机拿到它只能白试一次。
+  for (const name of ['vgate0', 'Wintun', 'Clash Verge', 'Mihomo']) {
+    assert.equal(isVpnInterface(name), true, name)
+  }
+  const host = ifaces({ vgate0: '172.30.205.19', '以太网': '10.234.101.216' })
+  assert.deepEqual(lanUrls(18787, host), ['http://10.234.101.216:18787'])
+  assert.equal(lanUrls(18787, host).includes('http://172.30.205.19:18787'), false)
+  for (const name of ['以太网', 'Ethernet', 'Wi-Fi', 'wlan0', 'enp3s0']) {
     assert.equal(isVpnInterface(name), false, name)
   }
 })
@@ -753,12 +769,12 @@ test('容器里没有局域网候选：容器 eth0 不进清单，172 段判据�
   // 不在容器：eth0 的 172 段照旧是合法局域网候选（1012 拍板不被本改动推翻）。
   assert.deepEqual(lanUrls(18787, containerIfaces, { inContainer: false }), ['http://172.18.0.2:18787'])
   // 在容器：同一份网卡快照一条私网候选都不产出。
-  assert.deepEqual(lanUrls(18787, containerIfaces, { inContainer: true }), [])
-  assert.deepEqual(lanCandidates(18787, containerIfaces, { inContainer: true }), [])
+  assert.deepEqual(lanUrls(18787, containerIfaces, { inContainer: true, isHostNic: () => false }), [])
+  assert.deepEqual(lanCandidates(18787, containerIfaces, { inContainer: true, isHostNic: () => false }), [])
 })
 
 // 反馈 3197：NAS Docker network_mode: host 下容器看到的是宿主真实网卡（bridge0=192.168.31.200，
-// 手机能拨进来），但 /.dockerenv 命中让 1569 把私网清单整条清掉，二维码只剩 MQTT 线路。
+// 手机能拨进来），但 /.dockerenv 命中让 1569 把私网清单整条清掉，二维码里一条地址都不剩。
 // 判据改成「看到除 lo / eth0 外的非虚拟网卡挂了 RFC1918 就算 host 网络，不清空」。
 test('host 网络容器：看到宿主真实网卡时私网候选不清空，bridge0 进清单', () => {
   const hostNet = ifaces({
@@ -782,10 +798,31 @@ test('桥接容器仍为空：只有 lo + eth0 时维持 1569 清空，eth0 不�
   const bridged = ifaces({ lo: '127.0.0.1', eth0: '172.18.0.2' })
   // 同一份快照：不在容器时 eth0 的 172 段照旧是合法候选；在容器时一条都不产出。
   assert.deepEqual(lanUrls(18787, bridged, { inContainer: false }), ['http://172.18.0.2:18787'])
-  assert.deepEqual(lanUrls(18787, bridged, { inContainer: true }), [])
+  assert.deepEqual(lanUrls(18787, bridged, { inContainer: true, isHostNic: () => false }), [])
   // 虚拟网卡挂私网也不算「宿主真实网卡」，桥接容器仍清空。
   const withVirtual = ifaces({ lo: '127.0.0.1', eth0: '172.18.0.2', docker0: '172.17.0.1', 'br-4fda23006641': '172.18.1.1' })
-  assert.deepEqual(lanUrls(18787, withVirtual, { inContainer: true }), [])
+  assert.deepEqual(lanUrls(18787, withVirtual, { inContainer: true, isHostNic: () => false }), [])
+})
+
+// 反馈 3326：NAS / 树莓派 / 关掉 predictable names 的机器上，宿主唯一那块真实网卡就叫 eth0。
+// 「是不是宿主网卡」这个事实由 `opts.isHostNic` 注入 —— CI 上没有 /sys/class/net，不能靠真 sysfs。
+test('eth0 有 device 链接（宿主真实网卡）：host 网络容器里放行它的私网候选', () => {
+  const eth0Only = ifaces({ lo: '127.0.0.1', eth0: '192.168.1.9', docker0: '172.17.0.1' })
+  // 快照里除了 lo + eth0 只剩被黑名单挡掉的虚拟口：按名字跳过 eth0 会让这台机器一条候选都不报。
+  const isHostNic = (name) => name === 'eth0'
+  assert.deepEqual(lanUrls(18787, eth0Only, { inContainer: true, isHostNic }), ['http://192.168.1.9:18787'])
+  assert.deepEqual(lanCandidates(18787, eth0Only, { inContainer: true, isHostNic }), [
+    { url: 'http://192.168.1.9:18787', interface: 'eth0', family: 'IPv4', address: '192.168.1.9' },
+  ])
+  // 同一个事实给 false 就照 1569 清空：放行与否只由这一个判据决定。
+  assert.deepEqual(lanUrls(18787, eth0Only, { inContainer: true, isHostNic: () => false }), [])
+})
+
+test('eth0 没有 device 链接（桥接容器的 veth 那头）：维持清空', () => {
+  const bridged = ifaces({ lo: '127.0.0.1', eth0: '172.18.0.2' })
+  assert.deepEqual(lanUrls(18787, bridged, { inContainer: true, isHostNic: () => false }), [])
+  // 同一份快照换成「是宿主网卡」的事实就放行：分支由注入的事实决定，不靠 iflink 之类旁证。
+  assert.deepEqual(lanUrls(18787, bridged, { inContainer: true, isHostNic: () => true }), ['http://172.18.0.2:18787'])
 })
 
 test('容器里 advertisedCandidates 退到公网候选 + 手填地址，不是彻底失联', () => {
@@ -797,12 +834,12 @@ test('容器里 advertisedCandidates 退到公网候选 + 手填地址，不是�
     ['http://172.18.0.2:18787'],
   )
   assert.deepEqual(
-    advertisedCandidates(18787, ifs, { inContainer: true }).map((c) => c.url),
+    advertisedCandidates(18787, ifs, { inContainer: true, isHostNic: () => false }).map((c) => c.url),
     ['http://36.140.243.33:18787'],
   )
   // 手填地址走 withManualCandidate 单独追加，不受容器开关影响（容器用户常靠手填公网入口）。
   assert.deepEqual(
-    withManualCandidate(lanInterfaces(18787, ifs, { inContainer: true }), 'https://my-host.example:8443').map((c) => c.url),
+    withManualCandidate(lanInterfaces(18787, ifs, { inContainer: true, isHostNic: () => false }), 'https://my-host.example:8443').map((c) => c.url),
     ['https://my-host.example:8443'],
   )
 })

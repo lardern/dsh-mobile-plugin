@@ -1,5 +1,8 @@
+// 2026-12-11：补桌面壳启动失败原因码守卫——按原因选文案、通用兜底、11 门语言键齐。
+// 2026-12-11：补退役中转地址的面板守卫——退役域名标停用、普通自建地址不受影响、色调降级。
 // 2026-12-03：群码入口已撤，SSR 冒烟去掉对应组件与用例。
 // 2026-11-26：两档版日夜按钮与外壳按钮组已清掉，SSR 冒烟改用三档版唯一实现。
+// 2026-12-19：补一键搭建写回前总开关关闭的守卫——提示条出现、按钮走 relay/toggle、文案十一门齐。
 // 冒烟渲染：在 node 里把各张卡与配置弹窗渲染一遍，抓运行期崩（不依赖浏览器）。
 // Base UI 的弹窗走 portal，SSR 渲染出来是空字符串，弹窗要另用浏览器验收。
 // 2026-11-24：公告组件早删了，烟测里那三处残留引用清掉。
@@ -332,6 +335,132 @@ if (!consoleSrc.includes("apiPost<StatusView & { applyError?: string }>('/api/re
   console.log('FAIL 配置保存：下发失败时没回填宿主状态，开关要刷新才会变')
 } else {
   console.log('ok   配置保存：下发失败仍报错，同时回填状态让开关即时生效')
+}
+
+// ── 退役中转地址：展示层标停用、提示换线路，普通自建地址完全不受影响 ──────────
+//
+// 11-29 退役只撤掉了配置写入与选路，老配置残留仍会让插件每轮重连 ECONNREFUSED。
+// 面板从前只看 `tunnel.state`，把残留报成普通「连接失败」，用户不知道该换线路。
+// 这里钉住：退役 host 精确匹配、文案/色调降级、自建地址照旧、真连着的同名自建不误报。
+const format = await server.ssrLoadModule('/src/lib/format.ts')
+const retiredHosts = ['ai-hub-de-1.wnluo.com', 'ai-hub-jd-1.wnluo.com', 'dsh.iouf.cn', 'dsh.yfyidc.cn']
+const retiredUrl = `https://${retiredHosts[0]}`
+const customUrl = 'https://my-own-relay.example.org'
+
+function guard(label, ok) {
+  if (ok) console.log(`ok   ${label}`)
+  else {
+    failed += 1
+    console.log(`FAIL ${label}`)
+  }
+}
+
+for (const host of retiredHosts) {
+  guard(`退役域名 ${host} 被识别`, format.isRetiredRelayUrl(`https://${host}/tunnel`) === true)
+}
+for (const url of [
+  `https://sub.${retiredHosts[0]}`,
+  `https://not-${retiredHosts[0]}`,
+  `https://${retiredHosts[0]}.example.org`,
+  customUrl,
+  '',
+  null,
+]) {
+  guard(`非退役地址 ${url || '(空)'} 不受影响`, format.isRetiredRelayUrl(url) === false)
+}
+guard('退役地址的 error 档色调降为 off', format.tunnelTone('error', retiredUrl) === 'off')
+guard('普通自定义地址的 error 档仍是 error', format.tunnelTone('error', customUrl) === 'error')
+guard('退役地址显示停用提示', format.tunnelText('error', retiredUrl) === t('panel.connection.tunnelRetired'))
+guard('普通自定义地址仍显示连接失败', format.tunnelText('error', customUrl) === t('panel.status.error'))
+guard('真连着的同名自建中转不误报停用', format.tunnelTone('connected', retiredUrl) === 'ok')
+
+const connectionProps = (relayUrl) => ({
+  status: {
+    ...status,
+    relayUrl,
+    tunnel: { state: 'error', error: 'tunnel register: ECONNREFUSED 127.0.0.1:443' },
+  },
+  addressBook,
+  busy: '',
+  port: 51864,
+  version: '0.5.80',
+  versionIssues: [],
+  onOpenPortSettings: noop,
+  onStopFrp: noop,
+  onManageTailcat: noop,
+  onManageP2P: noop,
+  onManageCloudflare: noop,
+  onManageCloudflareNamed: noop,
+  onManageZeroNews: noop,
+  restartError: null,
+})
+const retiredHtml = renderToString(h(ToastProvider, {}, h(Conn.ConnectionCard, connectionProps(retiredUrl))))
+const customHtml = renderToString(h(ToastProvider, {}, h(Conn.ConnectionCard, connectionProps(customUrl))))
+guard('退役地址的格子渲染出停用提示与换线说明',
+  retiredHtml.includes(t('panel.connection.tunnelRetired'))
+  && retiredHtml.includes(t('panel.connection.tunnelRetiredHint'))
+  && !retiredHtml.includes('ECONNREFUSED'))
+guard('普通自定义地址渲染仍是连接失败，且不出现换线说明',
+  customHtml.includes(t('panel.status.error'))
+  && !customHtml.includes(t('panel.connection.tunnelRetired'))
+  && !customHtml.includes(t('panel.connection.tunnelRetiredHint')))
+
+// ── 桌面壳启动失败：按原因码给可执行提示，通用兜底仍在，11 门语言键齐 ────────────
+// 壳的 panic 正文不外发，只有归类后的原因码到前端；这里钉住映射、兜底与文案本身。
+const remote = await server.ssrLoadModule('/src/lib/remote-computers.ts')
+const { REMOTE_COMPUTERS: RC } = await server.ssrLoadModule('/src/lib/i18n/messages/remote-computers.ts')
+guard('权限失败归到权限文案键', remote.shellFallbackKey('shell-permission') === 'panel.remote.shellPermission')
+guard('WebView 运行库失败归到 WebView 文案键', remote.shellFallbackKey('shell-webview') === 'panel.remote.shellWebview')
+guard('远端首页无内容 / 超时没标题各自归到对应文案键',
+  remote.shellFallbackKey('shell-no-page') === 'panel.remote.shellNoPage'
+  && remote.shellFallbackKey('shell-no-title') === 'panel.remote.shellNoTitle')
+guard('未知原因与没原因都走通用兜底',
+  remote.shellFallbackKey('shell-generic') === 'panel.remote.shellFellBack'
+  && remote.shellFallbackKey(undefined) === 'panel.remote.shellFellBack'
+  && remote.shellFallbackKey('whatever') === 'panel.remote.shellFellBack')
+// 卡片确实按原因码挑文案，不是写死通用那句。
+const cardSrc = await readFile(new URL('../src/components/RemoteComputersCard.tsx', import.meta.url), 'utf8')
+guard('卡片按原因码选回退文案', cardSrc.includes('t(shellFallbackKey(result.shellFailReason))'))
+// 11 门语言都要有这几条回退文案，且不是空串；简中那条权限文案得真给可执行指引。
+for (const key of ['panel.remote.shellPermission', 'panel.remote.shellWebview', 'panel.remote.shellNoPage', 'panel.remote.shellNoTitle']) {
+  const missing = Object.entries(RC).filter(([, table]) => !table[key]).map(([language]) => language)
+  guard(`${key} 多语言键齐（缺：${missing.join(',') || '无'}）`, missing.length === 0 && Object.keys(RC).length === 11)
+}
+guard('权限文案含换目录与停客户端指引',
+  RC['zh-Hans']['panel.remote.shellPermission'].includes('目录')
+  && RC['zh-Hans']['panel.remote.shellPermission'].includes('客户端'))
+guard('WebView2 文案含运行库修复指引', RC['zh-Hans']['panel.remote.shellWebview'].includes('WebView2'))
+
+// ── 一键搭建写回：总开关关着先提示，页面上给「打开远程访问并重试」────────────────
+//
+// 页面本身要真浏览器点（开关状态来自轮询，点完才重跑写回），这里钉住能静态验的部分：
+// 关闭时有那颗按钮和说明、按钮点击先打 relay/toggle {enabled:true} 再重试写回、
+// 只有读到 enabled === false 才挂提示条、文案十一门齐全。
+const { SetupRelaySwitchPrompt } = await server.ssrLoadModule('/src/components/SetupRelaySwitchPrompt.tsx')
+const { SETUP: SETUP_TABLE } = await server.ssrLoadModule('/src/lib/i18n/messages/setup.ts')
+const promptHtml = renderToString(h(SetupRelaySwitchPrompt, { busy: false, error: '', onEnable: noop }))
+guard('总开关关着时出现说明与「打开远程访问并重试」',
+  promptHtml.includes(t('panel.setup.relayOffTitle'))
+  && promptHtml.includes(t('panel.setup.relayOffHint'))
+  && promptHtml.includes(t('panel.setup.relayEnableAndRetry')))
+const enablingHtml = renderToString(h(SetupRelaySwitchPrompt, { busy: true, error: '', onEnable: noop }))
+guard('正在打开时按钮换成进行中并禁用',
+  enablingHtml.includes(t('panel.setup.relayEnabling')) && enablingHtml.includes('disabled'))
+const promptErrorHtml = renderToString(h(SetupRelaySwitchPrompt, { busy: false, error: 'toggle failed', onEnable: noop }))
+guard('打开失败的原因显示在提示条里', promptErrorHtml.includes('toggle failed'))
+
+const setupPageSrc = await readFile(new URL('../src/components/AISetupPage.tsx', import.meta.url), 'utf8')
+guard('按钮点击路径先调 relay/toggle {enabled:true} 再自动重试写回',
+  setupPageSrc.includes("apiPost('/api/relay/toggle', { enabled: true }")
+  && setupPageSrc.includes('await deployNext()'))
+guard('只有读到 enabled === false 才提示，且完成态不再挂提示条',
+  setupPageSrc.includes('view.enabled === false')
+  && setupPageSrc.includes("relayOff && deployState?.status !== 'done' ? (")
+  && setupPageSrc.includes('<SetupRelaySwitchPrompt'))
+
+for (const key of ['panel.setup.relayOffTitle', 'panel.setup.relayOffHint', 'panel.setup.relayEnableAndRetry', 'panel.setup.relayEnabling']) {
+  const missing = Object.entries(SETUP_TABLE).filter(([, table]) => !table[key]).map(([language]) => language)
+  guard(`${key} 十一门语言齐全（缺：${missing.join(',') || '无'}）`, missing.length === 0 && Object.keys(SETUP_TABLE).length === 11)
 }
 
 await server.close()

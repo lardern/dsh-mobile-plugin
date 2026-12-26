@@ -24,7 +24,7 @@ const assert = require('node:assert/strict');
 const { handleSessions, buildSessionsResponse, invalidateSessionList } = require('../lib/mobile/sessions.js');
 const { handleDeviceStream } = require('../lib/mobile/events.js');
 const { applySessionListEvent } = require('../lib/mobile/session-list-snapshot.js');
-const { sessionListSnapshotOf } = require('../lib/mobile/session-cache.js');
+const { sessionListProjectionOf } = require('../lib/mobile/session-cache.js');
 
 /** 造一条与宿主 sessions.list 同形的摘要：标题在 projections.values.title 里。 */
 function mkSession(sessionId, title, cwd, updatedAt, extra = {}) {
@@ -138,7 +138,7 @@ test('摘要帧维护出的快照与全量重建逐字段一致，且命中快�
   ]);
   const first = await readSessions(ctx);
   assert.equal(ctx.state.listCalls, 1);
-  assert.ok(sessionListSnapshotOf(ctx, 'dev-a').valid, '第一次全量重建后快照应有效');
+  assert.ok(sessionListProjectionOf(ctx).valid, '第一次全量重建后投影应有效');
 
   await feedSummaryFrames(ctx, [
     { sessionId: 's-1', updatedAt: 3000, running: true, projections: { values: { title: '新标题' } } },
@@ -180,7 +180,7 @@ test('摘要帧带来快照里没有的 sessionId 时只补那一行，宿主调
       projections: { values: { title: '桌面上刚建的' } },
     },
   });
-  assert.ok(sessionListSnapshotOf(ctx, 'dev-a').valid, '字段齐全的新会话不该让整份快照失效');
+  assert.ok(sessionListProjectionOf(ctx).valid, '字段齐全的新会话不该让整份投影失效');
 
   const listCallsBefore = ctx.state.listCalls;
   const response = await readSessions(ctx);
@@ -209,7 +209,7 @@ test('新 sessionId 的摘要帧缺必需字段时退回全量，不猜一行', 
     sessionId: 's-new',
     summary: { sessionId: 's-new', projections: { values: { title: '只有标题' } } },
   });
-  assert.equal(sessionListSnapshotOf(ctx, 'dev-a').valid, false, '字段不全的新会话必须让快照失效');
+  assert.equal(sessionListProjectionOf(ctx).valid, false, '字段不全的新会话必须让投影失效');
 
   ctx.state.items = [
     mkSession('s-1', '旧标题', '/ws/a', 1000),
@@ -228,14 +228,14 @@ test('写操作只让下一发读回源，第二发重新命中快照', async ()
   // 写操作（已读回执 / 改名 / 置顶……同一条 invalidateSessionList）之后宿主那一份变了。
   ctx.state.items = [mkSession('s-1', '写后新标题', '/ws/a', 2000)];
   invalidateSessionList(ctx);
-  assert.ok(sessionListSnapshotOf(ctx, 'dev-a').valid,
-    '写操作不该把整份快照标成失效：那会让之后几秒的每一发读都去全量重建');
+  assert.equal(sessionListProjectionOf(ctx).valid, false,
+    '写操作必须让全局投影失效，下一发读回源重建');
 
   const afterWrite = await readSessions(ctx);
   assert.equal(ctx.state.listCalls, 2, '写后的第一发读必须回源');
   assert.equal(afterWrite.items[0].title, '写后新标题', '回源结果要能立刻看到写后的数据');
   assert.notEqual(afterWrite.revision, before.revision);
-  assert.ok(sessionListSnapshotOf(ctx, 'dev-a').valid, '回源成功后快照应重新有效');
+  assert.ok(sessionListProjectionOf(ctx).valid, '回源成功后投影应重新有效');
 
   const listCallsAfterRebuild = ctx.state.listCalls;
   const hit = await readSessions(ctx);
@@ -243,19 +243,21 @@ test('写操作只让下一发读回源，第二发重新命中快照', async ()
   assert.equal(hit.items[0].title, '写后新标题');
 });
 
-test('写操作期间别的设备的读不受影响，继续命中自己的快照', async () => {
+test('全局投影两台设备共用，写后两台都要重建', async () => {
   const ctx = makeCtx([mkSession('s-1', '旧标题', '/ws/a', 1000)]);
   await readSessions(ctx, '/api/mobile/v1/sessions', 'dev-a');
   await readSessions(ctx, '/api/mobile/v1/sessions', 'dev-b');
-  assert.equal(ctx.state.listCalls, 2, '两台设备各有一次冷启动全量');
+  assert.equal(ctx.state.listCalls, 1, '第二台设备直接读全局投影，不再各自冷启动全量');
 
   ctx.state.items = [mkSession('s-1', '写后新标题', '/ws/a', 2000)];
-  invalidateSessionList(ctx, 'dev-a');
+  invalidateSessionList(ctx);
 
-  // dev-b 的读没有义务跟着回源：它最多旧这一次写，下一帧摘要 / 下一轮重建会补上。
+  const devA = await readSessions(ctx, '/api/mobile/v1/sessions', 'dev-a');
+  assert.equal(ctx.state.listCalls, 2, '写后第一发读回源重建全局投影');
+  assert.equal(devA.items[0].title, '写后新标题');
   const devB = await readSessions(ctx, '/api/mobile/v1/sessions', 'dev-b');
-  assert.equal(ctx.state.listCalls, 2, '写操作只影响目标设备的那一发读');
-  assert.equal(devB.items[0].title, '旧标题');
+  assert.equal(ctx.state.listCalls, 2, '另一台设备直接命中重建后的同一份投影');
+  assert.equal(devB.items[0].title, '写后新标题');
 });
 
 test('帧说某条会话被删除 / 归档时整份失效，不在快照里硬删一行', async () => {
@@ -268,8 +270,8 @@ test('帧说某条会话被删除 / 归档时整份失效，不在快照里硬�
       sessionId: 's-1',
       summary: { sessionId: 's-1', ...patch },
     });
-    assert.equal(sessionListSnapshotOf(ctx, 'dev-a').valid, false,
-      `${JSON.stringify(patch)} 必须让整份快照失效`);
+    assert.equal(sessionListProjectionOf(ctx).valid, false,
+      `${JSON.stringify(patch)} 必须让整份投影失效`);
 
     ctx.state.items = [];
     const response = await readSessions(ctx);
@@ -350,11 +352,129 @@ test('全量重建失败时回上一份快照，别把侧栏清空', async () =>
   // 2026-12-11：兜底那份必须标 stale。否则 App 会把一次失败当成干净对账（syncedAt 前进、
   // 补拉停掉），此后 ?rev= 又一直命中同一枚指纹 —— 侧栏停在旧清单上再也换不回来。
   assert.equal(after.stale, true, '旧快照兜底必须标 stale，App 才会继续补拉');
-  assert.equal(sessionListSnapshotOf(ctx, 'dev-a').valid, false, '失败后快照仍是失效状态，下次继续重试');
+  assert.equal(sessionListProjectionOf(ctx).valid, false, '失败后投影仍是失效状态，下次继续重试');
 
   // 带 rev 的读也不能被「几十字节的 unchanged」洗成新鲜的：那同样是这份旧内容。
   const viaRev = await readSessions(ctx, `/api/mobile/v1/sessions?rev=${encodeURIComponent(before.revision)}`);
   assert.equal(viaRev.unchanged, undefined, '兜底不进 unchanged 短路');
   assert.equal(viaRev.stale, true);
   assert.deepEqual(viaRev.items, before.items);
+});
+
+// 2026-12-15：摘要帧在投影失效 / 正在重建时被丢弃要留回源重建标记；生成的列表响应用
+// 投影的内容变化时间（generatedAt），5 分钟老化看宿主整份重建时间，不能被告摘要帧续期。
+test('投影重建在飞时到达的摘要帧会留下回源重建标记，重建完成后下一读再问宿主', async () => {
+  const ctx = makeCtx([mkSession('s-1', '旧标题', '/ws/a', 1000)]);
+  await readSessions(ctx);
+  assert.equal(ctx.state.listCalls, 1);
+
+  ctx.state.items = [mkSession('s-1', '写后标题', '/ws/a', 2000)];
+  let release;
+  ctx.state.holdList = { promise: new Promise((resolve) => { release = resolve; }) };
+  const rebuilding = readSessions(ctx, '/api/mobile/v1/sessions?fresh=1');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ctx.state.holdList, null, 'fresh 回源应已卡在宿主枚举上');
+  assert.ok(sessionListProjectionOf(ctx).buildPromise, 'fresh 读在飞时投影应有在途构建');
+
+  // 摘要帧在宿主整份清单还在飞的时候到达：无法安全并进投影，必须留下重建标记。
+  applySessionListEvent(ctx, {
+    type: 'session/summary',
+    summary: { sessionId: 's-1', updatedAt: 3000, running: true, projections: { values: { title: '摘要帧标题' } } },
+  });
+  assert.equal(sessionListProjectionOf(ctx).rebuildNeeded, true, '被丢弃的摘要帧必须留下必须回源重建的标记');
+
+  release();
+  const first = await rebuilding;
+  assert.equal(first.items[0].title, '写后标题');
+  assert.equal(sessionListProjectionOf(ctx).valid, true);
+  assert.equal(sessionListProjectionOf(ctx).rebuildNeeded, true, '重建期间丢帧，重建落地后仍要再回源');
+
+  ctx.state.items = [mkSession('s-1', '摘要帧标题', '/ws/a', 3000, { running: true })];
+  const next = await readSessions(ctx);
+  assert.equal(ctx.state.listCalls, 3, '下一读必须回源，不能继续拿丢帧后的旧投影');
+  assert.equal(next.items[0].title, '摘要帧标题');
+});
+
+test('投影派生响应的 generatedAt 是内容变化时间：未变化不变，摘要帧更新后前进', async () => {
+  const ctx = makeCtx([mkSession('s-1', '旧标题', '/ws/a', 1000)]);
+  const realNow = Date.now;
+  let clock = 1_000_000_000_000;
+  Date.now = () => clock;
+  try {
+    const first = await readSessions(ctx);
+    clock += 5_000;
+    const second = await readSessions(ctx);
+    assert.equal(second.generatedAt, first.generatedAt, '未变化时 generatedAt 不许每次请求都取 Date.now()');
+
+    clock += 1_000;
+    applySessionListEvent(ctx, {
+      type: 'session/summary',
+      summary: { sessionId: 's-1', updatedAt: 2000, running: true, projections: { values: { title: '摘要帧改的' } } },
+    });
+    const third = await readSessions(ctx);
+    assert.equal(third.generatedAt, clock, '摘要帧更新后 generatedAt 前进到内容变化时刻');
+    assert.ok(third.generatedAt > first.generatedAt);
+  } finally { Date.now = realNow; }
+});
+
+// 2026-12-19：需求变更为「投影 30 秒可信窗口」——摘要帧维护的投影最多撑 30 秒，超过就回源
+// 整份重建，避免漏帧时手机带旧 rev 被 unchanged 钉住；5 分钟老化改为约束重建后的新投影。
+test('摘要帧最多撑 30 秒可信窗口，过期回源重建；5 分钟老化按重建时刻另算', async () => {
+  const ctx = makeCtx([mkSession('s-1', '旧标题', '/ws/a', 1000)]);
+  const realNow = Date.now;
+  let clock = 1_000_000_000_000;
+  Date.now = () => clock;
+  try {
+    await readSessions(ctx);
+    assert.equal(ctx.state.listCalls, 1);
+    clock += 29_000;
+    applySessionListEvent(ctx, {
+      type: 'session/summary',
+      summary: { sessionId: 's-1', updatedAt: 2000, running: true, projections: { values: { title: '摘要帧标题' } } },
+    });
+    const hit = await readSessions(ctx);
+    assert.equal(ctx.state.listCalls, 1, '30 秒内摘要帧维护的投影仍可命中');
+    assert.equal(hit.items[0].title, '摘要帧标题');
+    clock += 2_000;
+    await readSessions(ctx);
+    assert.equal(ctx.state.listCalls, 2, '超过 30 秒可信窗口，漏帧投影必须回源整份重建');
+    clock += 5 * 60 * 1000 + 1;
+    await readSessions(ctx);
+    assert.equal(ctx.state.listCalls, 3, '重建后的投影继续守 5 分钟老化');
+  } finally { Date.now = realNow; }
+});
+
+// 2026-12-15：等待最多 20 条消息预览期间，投影已经有效、宿主清单也已取完（building 归零），
+// 只有 buildPromise 还在。此间到达的摘要帧必须能并进投影，不能被当成「重建中」丢掉并置
+// rebuildNeeded，否则下一次读又全量回源、预览永远补不上。
+test('等待预览期间到达的摘要帧并进投影，不置回源标记，下一次读仍命中投影', async () => {
+  const ctx = makeCtx([mkSession('s-1', '旧标题', '/ws/a', 1000)]);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  ctx.apiProxy.sessions.history = async () => {
+    await gate;
+    return { result: { ok: true, value: { events: [] } } };
+  };
+  const pending = readSessions(ctx);
+  for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  const projection = sessionListProjectionOf(ctx);
+  assert.equal(ctx.state.listCalls, 1);
+  assert.ok(projection.valid, '宿主清单一取到投影就有效');
+  assert.equal(projection.building, 0, '宿主清单已取完，building 归零');
+  assert.ok(projection.buildPromise, '读列表还在等预览，buildPromise 仍在');
+
+  for (const [updatedAt, title] of [[2000, '摘要帧一'], [2500, '摘要帧二']]) {
+    applySessionListEvent(ctx, {
+      type: 'session/summary',
+      summary: { sessionId: 's-1', updatedAt, running: true, projections: { values: { title } } },
+    });
+    assert.equal(projection.rebuildNeeded, false, '等待预览期间丢帧会逼下一次读全量回源');
+    assert.equal(projection.rows[0].base.title, title, '摘要帧要能正常并进投影');
+  }
+  release();
+  await pending;
+
+  const next = await readSessions(ctx);
+  assert.equal(ctx.state.listCalls, 1, '下一次读必须命中投影，不再全量回源');
+  assert.equal(next.items[0].title, '摘要帧二');
 });

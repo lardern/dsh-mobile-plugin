@@ -306,7 +306,7 @@ test('会话消失（归档后清理）之后历史数字还在，只标成已�
   assert.equal(sorted.sessions[1].gone, true);
 });
 
-test('记录池上限只删最老的整条；卡片条数就是真实会话数，没有展示上限', () => {
+test('已清理记录池只按上限删最老；卡片条数就是真实会话数，没有展示上限', () => {
   const book = { version: 1, updatedAt: 0, days: {}, sessions: {}, composition: null };
   const baseAt = Date.UTC(2026, 9, 1);
   const total = ledger.MAX_RECORDS + 12;
@@ -316,11 +316,11 @@ test('记录池上限只删最老的整条；卡片条数就是真实会话数�
       at: baseAt + index * 60000,
       delta: usage({ uncachedInputTokens: 1 }),
     });
-    // 采集会把宿主累计值记成水位；删记录时它跟着一起没，所以这道上限必须抬得够高。
-    book.sessions[`s${index}`].watermark = usage({ uncachedInputTokens: 1 });
+    // 已清理的那些才会被上限裁掉；活记录有游标，一条都不能删。
+    book.sessions[`s${index}`].gone = true;
   }
   ledger.trim(book);
-  assert.equal(Object.keys(book.sessions).length, ledger.MAX_RECORDS, '记录池按上限留');
+  assert.equal(Object.keys(book.sessions).length, ledger.MAX_RECORDS, '已清理记录按上限留');
   assert.equal(book.sessions.s0, undefined, '最老的那条真删');
   assert.ok(book.sessions[`s${total - 1}`], '最新的还在');
   const overview = ledger.summarize(book, 'all', baseAt + 60 * 86400000);
@@ -746,7 +746,9 @@ test('路由：range 归一化，返回 { ok, overview }', async () => {
   assert.equal(normalizeRange('3d'), '3d');
 });
 
-test('路由：一发请求把六档全带回去（切标签不再发请求）', async () => {
+// 2026-12-20 需求变更：六档里当前档已经在 overview，ranges 再放一份等于把同一对象
+// 序列化两遍（热力图一等一大），这里省掉；不认识 heat=once 的老 App 照旧每档各带一份。
+test('路由：默认一发带其余五档，当前档不重复进 ranges', async () => {
   await withHome(async () => {
     const now = Date.now();
     const ctx = fakeCtx({ items: [{ sessionId: 's1', title: 'x', cwd: '/tmp/p', updatedAt: now }], projectionsById: { s1: tokenProjection(6, 3) } });
@@ -759,17 +761,36 @@ test('路由：一发请求把六档全带回去（切标签不再发请求）',
     assert.ok(res.body.ranges && typeof res.body.ranges === 'object', '必须带上 ranges');
     assert.deepEqual(
       Object.keys(res.body.ranges).sort(),
-      ['30d', '3d', '7d', 'all', 'today', 'yesterday'],
-      '六档一档都不许少：少一档，App 切到它就还得再发一次请求',
+      ['30d', '3d', '7d', 'all', 'yesterday'],
+      '当前档在 overview 里，ranges 只补其余五档',
     );
-    // 请求那一档与顶层 overview 是同一份（经过序列化后比内容，不是比引用）。
-    assert.deepEqual(res.body.ranges.today, res.body.overview, 'ranges 里那一档就是顶层那份，不另折一遍');
+    assert.equal(res.body.ranges.today, undefined, '当前档不重复：多一份就是多一整份热力图');
     for (const key of Object.keys(res.body.ranges)) {
       assert.equal(res.body.ranges[key].range, key, `${key} 那一份自己的 range 要对得上`);
     }
     // 窗口确实不一样：今天一天，近 30 天是三十天。
-    assert.equal(res.body.ranges.today.days.length, 1);
+    assert.equal(res.body.overview.days.length, 1);
     assert.equal(res.body.ranges['30d'].days.length, 30);
+    // 不带 heat=once 的老 App 照旧每档各带一份热力图。
+    assert.ok(Array.isArray(res.body.ranges['30d'].heatmap), '默认回包给老 App 保留各档热力图');
+    await settleWake();
+  });
+});
+
+// 2026-12-20：热力图与 range 无关（固定 364 天），六档本来是同一份数组序列化六遍。
+test('路由：heat=once 时热力图只随当前档给一份', async () => {
+  await withHome(async () => {
+    const now = Date.now();
+    const ctx = fakeCtx({ items: [{ sessionId: 's1', title: 'x', cwd: '/tmp/p', updatedAt: now }], projectionsById: { s1: tokenProjection(6, 3) } });
+    await collectStats(ctx, { force: true });
+    const req = { url: '/api/mobile/v1/stats/overview?range=7d&heat=once' };
+    const res = { status: null, body: null, writeHead(status) { this.status = status; }, end(payload) { this.body = JSON.parse(payload); } };
+    await handleStatsOverview(ctx, req, res);
+    assert.equal(res.status, 200);
+    assert.equal(res.body.overview.range, '7d');
+    assert.ok(Array.isArray(res.body.overview.heatmap), '当前档仍带一份热力图');
+    assert.equal(res.body.ranges['30d'].heatmap, undefined, '其余档不再各带一份');
+    assert.equal(res.body.ranges['30d'].days.length, 30, '其余档的数字照旧齐全');
     await settleWake();
   });
 });
@@ -882,6 +903,7 @@ test('构成快照跟着会话走，取最近活跃的那条', () => {
   const overview = ledger.summarize(book, '7d', now);
   assert.equal(overview.compositionSessionId, 'b', '取最后有动作的那条，不是谁后回是谁');
   assert.equal(overview.composition.systemTokens, 100);
+  assert.equal(overview.compositionAt, now, '观测时刻跟着这份快照一起下发，页面才能说「什么时候」');
 });
 
 test('全 0 的构成不算观测：最新那条空会话不顶掉别人的快照', () => {
@@ -905,6 +927,7 @@ test('一份非 0 构成都没有时整块不报（页面不画 0 的环）', ()
   const overview = ledger.summarize(book, '7d', now);
   assert.equal(overview.composition, undefined, '全 0 的快照不进总览');
   assert.equal(overview.compositionSessionId, undefined);
+  assert.equal(overview.compositionAt, undefined, '没有快照就没有观测时刻');
 });
 
 test('采集只把非 0 的构成写进记录', async () => {
@@ -1442,20 +1465,21 @@ test('读盘：老账本 daily 缺 requests 时不补 0，撤销才能按 steps 
   assert.equal(fresh.sessions.s2.daily[day].requests, 3, '新账本的 requests 原样读回');
 });
 
-// ── 2026-11-10：记录池淘汰先删「日志还在」的那些 ────────────────────────────────
-// 用户反馈「归档之后有时还会删除，删掉之后那些数据就没了」。`gone` 的记录背后已经
-// 没有任何日志，删了就是永久丢；活着的会话删了还能从日志重采。所以淘汰顺序换成
-// 「先删活的、最老先走」，`gone` 只在超过一半上限时才开始动。
-test('记录池淘汰：先删活的记录，已删除会话（gone）排在后面', () => {
+// ── 2026-12-14：淘汰只动「已清理」的记录，活记录永远不按条数删 ────────────────────
+// 2026-11-10 那版是「先删活的、保住 gone」，理由是 gone 背后没日志。代价是 gone 迟早
+// 占满上限，此后每轮采集新建的活记录都在保存前被删掉，采集游标跟着丢，下轮整段重折、
+// 按天总账越滚越大（现场：4000 条全 gone，按天账滚到 9.4 万亿）。现在活记录一条不删：
+// 记录是游标的唯一载体；`MAX_RECORDS` 只封顶已清理的那批。
+test('记录池淘汰：只删超出上限的已清理记录，活记录一条不动', () => {
   const book = { version: 1, updatedAt: 0, days: {}, sessions: {}, composition: null };
   const baseAt = Date.UTC(2026, 9, 1);
   const half = ledger.MAX_RECORDS;
-  // 一半 gone（日志已经没有了，删了就永久丢）+ 一半活的，都塞到超上限。
-  for (let index = 0; index < half; index += 1) {
+  // gone 比上限还多 12 条，另有 12 条活的：这正是会滚雪球的现场。
+  for (let index = 0; index < half + 12; index += 1) {
     ledger.applyDelta(book, { sessionId: `gone${index}`, at: baseAt + index * 60000, delta: usage({ uncachedInputTokens: 1 }) });
     book.sessions[`gone${index}`].gone = true;
   }
-  for (let index = 0; index < half + 12; index += 1) {
+  for (let index = 0; index < 12; index += 1) {
     ledger.applyDelta(book, { sessionId: `live${index}`, at: baseAt + index * 60000, delta: usage({ uncachedInputTokens: 1 }) });
   }
   const total = Object.keys(book.sessions).length;
@@ -1463,18 +1487,31 @@ test('记录池淘汰：先删活的记录，已删除会话（gone）排在后�
 
   ledger.trim(book);
 
-  assert.equal(Object.keys(book.sessions).length, ledger.MAX_RECORDS, '仍然只留上限那么多条');
+  assert.equal(Object.keys(book.sessions).length, ledger.MAX_RECORDS + 12, 'gone 封顶，活记录另算');
   const remaining = Object.keys(book.sessions);
-  assert.equal(remaining.filter((id) => id.startsWith('live')).length, 0,
-    '活的记录先被删干净（它们有日志，删了还能重采）');
+  assert.equal(remaining.filter((id) => id.startsWith('live')).length, 12,
+    '活的记录一条不删：它们是采集游标的唯一载体，删了就会整段重折');
   assert.equal(remaining.filter((id) => id.startsWith('gone')).length, ledger.MAX_RECORDS,
-    'gone 的记录一条不动：它们的日志已经没了，删掉就是永久丢');
-  assert.ok(book.sessions.gone0, '最老的 gone 也留着');
-  assert.equal(book.sessions.live0, undefined, '最老的活的先走');
+    'gone 只留上限那么多条，按最老先走');
+  assert.equal(book.sessions.gone0, undefined, '最老的 gone 先走');
+  assert.ok(book.sessions.gone12, '较新的 gone 先留着');
 });
 
-// 全账本都是 gone 时仍要有个封顶，否则长期使用会被永不变化的记录填满。
-test('记录池淘汰：gone 超过一半上限时才开始按最老先删，且留住最新的那一半', () => {
+test('记录池淘汰：活记录超过上限也不按条数删（游标不能丢）', () => {
+  const book = { version: 1, updatedAt: 0, days: {}, sessions: {}, composition: null };
+  const baseAt = Date.UTC(2026, 9, 1);
+  const total = ledger.MAX_RECORDS + 40;
+  for (let index = 0; index < total; index += 1) {
+    ledger.applyDelta(book, { sessionId: `live${index}`, at: baseAt + index * 60000, delta: usage({ uncachedInputTokens: 1 }) });
+  }
+
+  ledger.trim(book);
+
+  assert.equal(Object.keys(book.sessions).length, total, '一条都不删，体积交给 62 天瘦身控制');
+  assert.ok(book.sessions.live0, '最老的活记录也留着');
+});
+
+test('记录池淘汰：全账本都是 gone 时仍按上限封顶，留下最新的那批', () => {
   const book = { version: 1, updatedAt: 0, days: {}, sessions: {}, composition: null };
   const baseAt = Date.UTC(2026, 9, 1);
   const total = ledger.MAX_RECORDS + 100;
@@ -1735,4 +1772,35 @@ test('变异证明：改回静态JSONL跳过会被SQLite增长断言抓住', asy
   mutant._compile(source.replace(from, to).replace('num(record?.lastSeq) >= snapshot.eventCount - 1', 'true'), file);
   await assert.rejects(() => expectSqliteGrowth(mutant.exports.collectStats), (error) => error instanceof assert.AssertionError
     && error.message.includes('SQLite增长不能被静态JSONL冻结'));
+});
+
+test('桌面宿主：统计不从 ~/.dsh/sessions 找日志指纹，事件仍读桌面 history', async () => {
+  await withHome(async (home) => {
+    const log = eventLog(Date.now() - 130_000);
+    log.turn().step({ input: 100, output: 20 });
+    const items = [{ sessionId: 's1', title: 'x', updatedAt: Date.now() }];
+    const ctx = fakeCtx({
+      items,
+      projectionsById: { s1: projectionOf(log.events) },
+      historyById: { s1: historyOf(log.events) },
+    });
+    ctx.get = (name) => (name === 'desktopHistory' ? {} : undefined);
+    const sessionsDir = path.join(home, 'sessions');
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    const original = fs.readdirSync;
+    const seen = [];
+    fs.readdirSync = (...args) => { seen.push(String(args[0])); return original(...args); };
+    try {
+      const book = await collectStats(ctx, { force: true });
+      assert.equal(book.sessions.s1.billed.uncachedInputTokens, 100, '事件要来自宿主 history');
+      assert.equal(book.sessions.s1.billed.outputTokens, 20);
+    } finally {
+      fs.readdirSync = original;
+    }
+    assert.equal(
+      seen.some((dir) => dir === sessionsDir || dir.startsWith(`${sessionsDir}${path.sep}`)),
+      false,
+      '桌面有 desktopHistory 时不该再扫 DSH 的 ~/.dsh/sessions（那是另一个产品的数据）',
+    );
+  });
 });

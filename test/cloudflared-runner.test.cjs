@@ -1,3 +1,5 @@
+// 2026-12-18：钉住秒退/段错误作废缓存重下一次，以及网络类失败仍走退避、不触发重装。
+// 2026-12-11：钉住 QUIC 注册失败只回落一次 http2，以及退出原因按 429 / QUIC 分两句文案。
 // 2026-12-10：本代没发布过地址时，进程退出 / 连不上放弃也要撤掉从 relay.json 继承的旧地址（反馈 3304:10144）。
 // Cloudflare 快速隧道 runner：banner 地址解析、起停状态、崩溃退避重连与用户开关标记回归。
 // 钉住进程消失的清理契约：exit 单独到也清状态撤地址重连，exit+close 幂等，spawn error 后能重新起进程。
@@ -66,7 +68,7 @@ function retryClock() {
   };
 }
 
-function harness({ port = 49906, clock = {}, onAddress, onAddressGone, hasStaleAddress, ensure, probeAddress = () => true } = {}) {
+function harness({ port = 49906, clock = {}, onAddress, onAddressGone, hasStaleAddress, ensure, invalidateBin, probeAddress = () => true } = {}) {
   const root = tempDir();
   const children = [];
   const spawns = [];
@@ -78,11 +80,86 @@ function harness({ port = 49906, clock = {}, onAddress, onAddressGone, hasStaleA
     onAddress,
     onAddressGone,
     hasStaleAddress,
+    invalidateBin,
     probeAddress,
     ...clock,
   });
   return { runner, children, spawns, root };
 }
+
+test('进程秒退且一句输出都没有：作废缓存、重新下载一次再起，第二次不再重装', async (t) => {
+  const clock = retryClock();
+  let ensures = 0;
+  const invalidated = [];
+  const { runner, children } = harness({
+    port: 18787,
+    clock,
+    ensure: async () => { ensures += 1; return { path: `/fake/cloudflared-${ensures}`, source: 'download' }; },
+    invalidateBin: (target) => invalidated.push(target),
+  });
+  t.after(() => runner.dispose());
+  await runner.start();
+  assert.equal(children.length, 1);
+
+  // 刚起就退、没有任何日志：网络失败至少会留下连不上的输出，这种按二进制损坏处理。
+  children[0].emit('close', 1, null);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(invalidated, ['/fake/cloudflared-1'], '缓存里那份坏二进制要作废');
+  assert.equal(ensures, 2, '作废后重新下载一次');
+  assert.equal(children.length, 2, '重下后立刻再起，不先等退避');
+  assert.deepEqual(clock.timers, new Map(), '自愈这一轮不排退避定时器');
+
+  // 第二份仍然秒退：自愈只做一次，之后回到原有退避，不能无限重装。
+  children[1].emit('close', 1, null);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(invalidated.length, 1, '只作废一次');
+  assert.equal(ensures, 2, '不再重新下载');
+  assert.equal(clock.timers.size, 1, '回到原有退避重连');
+  assert.equal([...clock.timers.values()][0].ms, 1000);
+});
+
+test('段错误退出：即使有输出也按二进制损坏作废缓存并重下', async (t) => {
+  const clock = retryClock();
+  let ensures = 0;
+  const invalidated = [];
+  const { runner, children } = harness({
+    port: 18787,
+    clock,
+    ensure: async () => { ensures += 1; return { path: `/fake/cloudflared-${ensures}`, source: 'cache' }; },
+    invalidateBin: (target) => invalidated.push(target),
+  });
+  t.after(() => runner.dispose());
+  await runner.start();
+  children[0].stderr.emit('data', '2026-12-18T10:00:00Z INF Starting tunnel\n');
+  children[0].emit('close', null, 'SIGSEGV');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(invalidated, ['/fake/cloudflared-1']);
+  assert.equal(ensures, 2);
+  assert.equal(children.length, 2);
+  assert.equal(clock.timers.size, 0);
+});
+
+test('网络类失败即使秒退也不作废缓存：仍走原退避', async (t) => {
+  const clock = retryClock();
+  let ensures = 0;
+  const invalidated = [];
+  const { runner, children } = harness({
+    port: 18787,
+    clock,
+    ensure: async () => { ensures += 1; return { path: '/fake/cloudflared', source: 'cache' }; },
+    invalidateBin: (target) => invalidated.push(target),
+  });
+  t.after(() => runner.dispose());
+  await runner.start();
+  children[0].stderr.emit('data', '2026-12-18T10:00:00Z ERR Failed to dial a quic connection error="timeout"\n');
+  children[0].emit('close', 1, null);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(invalidated, [], '有网络类日志的退出不能当二进制坏了');
+  assert.equal(ensures, 1, '不能因此重装');
+  assert.equal(children.length, 1);
+  assert.equal(clock.timers.size, 1, '照原逻辑排退避重连');
+  assert.equal([...clock.timers.values()][0].ms, 1000);
+});
 
 test('端口未就绪时不启动，status 报 waitingForPort', async () => {
   let port = 0;
@@ -563,6 +640,58 @@ test('只有地址、一直没连上边缘：不交地址，超时把真实原�
   assert.match(st.error, /7844/, '要指出最常见的拦截原因');
   assert.match(st.error, /Failed to dial a quic/, '要把 cloudflared 的原话带出来');
   assert.deepEqual(gone, [], '本来就没上报过地址，没有要撤的');
+});
+
+test('QUIC 注册失败只回落一次 http2：新进程带 --protocol，且不再循环切协议', async () => {
+  const clock = retryClock();
+  const connectFns = [];
+  const { runner, children, spawns } = harness({
+    port: 18787,
+    clock: {
+      ...clock,
+      connectTimerImpl: (fn) => { connectFns.push(fn); return connectFns.length; },
+      clearConnectTimerImpl: () => {},
+    },
+  });
+  await runner.start();
+  assert.equal(spawns[0].args.includes('--protocol'), false, '首选仍是默认 QUIC，回落前不带 --protocol');
+
+  children[0].stderr.emit('data', `${BANNER}\n`);
+  children[0].stderr.emit('data', '2026-11-22T10:00:05Z ERR Failed to dial a quic connection error="timeout: no recent network activity"\n');
+  connectFns[0]();
+  assert.match(runner.status().error, /7844/, '回落当时也把 7844/代理这层原因留在状态里');
+  assert.equal(clock.timers.size, 1, 'QUIC 失败只排一次回落重连');
+
+  await clock.tick();
+  assert.equal(spawns.length, 2, '退避到点真起了新进程');
+  const retried = spawns[1].args;
+  assert.ok(retried.includes('--protocol') && retried.includes('http2'), '回落进程带 --protocol http2');
+  assert.equal(retried[1], '--config');
+  assert.equal(fs.readFileSync(retried[2], 'utf8'), '', '回落仍用插件自管空配置，不能绕开 2348 的隔离');
+
+  // 回落之后再来 QUIC 失败：不再排第二次回落，别在 quic/http2 之间来回切。
+  children[1].stderr.emit('data', '2026-11-22T10:00:09Z ERR Failed to dial a quic connection error="timeout"\n');
+  connectFns[1]();
+  assert.equal(clock.timers.size, 0, '只回落一次，第二次 QUIC 失败不再排回落重连');
+  assert.equal(spawns.length, 2, '没有多协议状态机，不会反复起进程');
+  await runner.stop();
+});
+
+test('进程退出原因按最后一行区分 429 与 QUIC/7844，不让原始末行盖掉拦截提示', async () => {
+  for (const [line, want, unwanted] of [
+    ['2026-11-22T10:00:05Z ERR Too many requests, status 429', /频率限制.*ZeroNews.*节点小宝.*自建中转/, /7844/],
+    ['2026-11-22T10:00:05Z ERR Failed to dial a quic connection error="timeout"', /7844|代理/, /频率限制/],
+  ]) {
+    const { runner, children } = harness({ port: 18787 });
+    await runner.start();
+    children[0].stderr.emit('data', `${line}\n`);
+    children[0].emit('exit', 1, null);
+    const message = runner.status().error;
+    assert.match(message, /cloudflared 已退出/);
+    assert.match(message, want, `末行「${line}」要有对应的人话提示`);
+    assert.doesNotMatch(message, unwanted, `末行「${line}」不能串到另一类提示`);
+    await runner.stop();
+  }
 });
 
 test('本代没发布过地址也要撤掉继承来的旧地址：进程退出时撤', async () => {

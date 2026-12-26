@@ -1,3 +1,5 @@
+// 本次改动：钉住直连检测「面板等得比宿主久」；失败分「没答」与「答了但不是本机」两档。
+// 2026-12-15：浏览器没弹出时给的登录链接独立留住，两分钟超时只换状态文案，链接不可被一起清掉。
 // 2026-12-11：主配置页给 NetworkRegions 多传了本机 frpc/cloudflared 弹窗入口，调用拆成多行；
 // 「挂标签面板」那条断言改认组件与 prop、不再匹配整行字面，并把新增 prop 一并钉住。
 // 2026-12-07：未连接也要能看到并点「重置本机设置」——登录走不通时的兜底入口，不再只挂在已连接分支。
@@ -15,6 +17,7 @@
 // 宿主侧线路能力保留；下面相应断言随之收窄。
 // 2026-11-27 用户反馈第八轮：未接入时面板给「登录」按钮，点进服务商页走一键接入。
 // 网络配置独立页：hash 路由、隐藏顶栏、自建中转检测与明文 http 提示。
+// 2026-12-24：服务商线路状态变化时回调同时重读 status 与配对快照，守卫断言跟着更新。
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
@@ -77,8 +80,23 @@ test('直连地址回环检测：打回宿主自己（service=dsh-mobile-plugin 
     // 2026-11-26：新增土耳其语，界面语言数由 10 变 11，断言跟着抬。
     assert.equal(panel.split(`'${key}':`).length - 1, 11, `${key} 要十一门齐全`);
   }
-  // 2026-12-07：回环检测红字原写「检查地址端口」，无 NAT 回流时是误报；文案改为说明只是本机自查、外网以手机流量实测为准（反馈 2899）。
-  assert.match(panel, /'panel\.address\.detectLoopFail': '本机回环自检没通过[^\x27]*手机能不能连入请以断 Wi-Fi 走流量实测为准'/, '失败文案要说明只是本机自查、外网以手机实测为准');
+  // 2026-12-20：反馈 5772——超时/没回包不再断言「电脑访问不到」，只说没收到回应、外网以手机实测为准。
+  assert.match(panel, /'panel\.address\.detectLoopFail': '检测没收到回应[^\x27]*断 Wi-Fi 走流量实测'/, '「没答」文案不能断言本机访问不到');
+  const failText = /'panel\.address\.detectLoopFail': '([^']*)'/.exec(panel)?.[1] ?? '';
+  const otherText = /'panel\.address\.detectLoopOther': '([^']*)'/.exec(panel)?.[1] ?? '';
+  assert.ok(failText && otherText && failText !== otherText, '「没答」与「答了但不是本机」必须是两档文案');
+  assert.doesNotMatch(panel, /电脑自己访问不到|電腦自己存取不到/, '不再用「电脑自己访问不到」这句误导');
+});
+
+test('直连检测：面板等待必须长于宿主探测，防 6 秒对 6 秒的假阴性', () => {
+  // 宿主对 probe-direct 的单项超时是 6 秒；面板若也卡 6 秒，慢一次的响应会先被面板掐成红字。
+  // 照中转测速「宿主 6 秒、面板 12 秒」留出余量，谁把面板改回去这条就红。
+  const api = read('React', 'src', 'lib', 'api.ts');
+  const host = read('lib', 'routes', 'control-plane.js');
+  const hostMs = Number((/RELAY_PROBE_TIMEOUT_MS = (\d+)/.exec(host) ?? [])[1]);
+  const panelMs = Number(((/probeDirect[\s\S]{0,400}?timeoutMs: ([\d_]+)/.exec(api) ?? [])[1] ?? '').replaceAll('_', ''));
+  assert.equal(hostMs, 6000, '宿主探测仍是 6 秒');
+  assert.ok(Number.isFinite(panelMs) && panelMs > hostMs, `面板等待 ${panelMs}ms 必须大于宿主 ${hostMs}ms`);
 });
 
 test('局域网 / IPv6 只选不手填，且能「添加地址」', () => {
@@ -303,7 +321,7 @@ test('操作文案人话化、断开/重置后刷新 status，且不再有打开
   const config = read('React', 'src', 'components', 'RelayConfigDialog.tsx');
   assert.match(config, /onProviderChanged/, '回调经 RelayConfigDialog 传下来');
   const consoleSrc = read('React', 'src', 'Console.tsx');
-  assert.match(consoleSrc, /onProviderChanged=\{\(\) => void loadStatus\(\)\}/, 'Console 收到回调后重读 status');
+  assert.match(consoleSrc, /onProviderChanged=\{\(\) => \{ void loadStatus\(\); void loadPairing\(\) \}\}/, 'Console 收到回调后同时重读 status 与配对快照');
 });
 
 test('引导页一颗按钮原地接入：装客户端 / 等确认 / 超时收口，不再进旧配置页', () => {
@@ -327,6 +345,28 @@ test('引导页一颗按钮原地接入：装客户端 / 等确认 / 超时收�
   for (const key of ['panel.zeronews.loginTimeout', 'panel.zeronews.openFailed']) {
     // 2026-11-26：新增土耳其语，界面语言数由 10 变 11，断言跟着抬。
     assert.equal(panel.split(`'${key}':`).length - 1, 11, `${key} 要十一门齐全`);
+  }
+});
+
+test('浏览器没弹出时给的登录链接独立留住，两分钟超时只换状态文案', () => {
+  // 2026-12-15 用户要求：自动弹浏览器失败时把登录链接显示出来给人复制。原来这条链接塞在 note
+  // 里，两分钟后被 loginTimeout 一起冲掉，用户复制不到；现在链接单独一份状态、单独一行渲染。
+  for (const file of ['ProviderRegionPanel.tsx', 'ZeroNewsQuickLink.tsx']) {
+    const src = read('React', 'src', 'components', file);
+    assert.match(src, /const \[manualUrl, setManualUrl\] = useState\(''\)/, `${file} 链接要单独一份状态`);
+    assert.match(src, /setManualUrl\(!res\.opened && res\.url \? res\.url : ''\)/, `${file} 浏览器没开才记链接`);
+    // 超时回调只写 note，不许再把 manualUrl 一起清掉。
+    const timeout = src.match(/setTimeout\(\(\) => \{([\s\S]*?)\}, 120_000\)/);
+    assert.ok(timeout, `${file} 有两分钟超时`);
+    assert.doesNotMatch(timeout[1], /setManualUrl/, `${file} 超时不能清掉链接`);
+    assert.match(timeout[1], /setNote\(t\('panel\.zeronews\.loginTimeout'\)\)/, `${file} 超时只换状态文案`);
+    // 链接单独一行，复用与原 note 相同的一行样式，不新造样式。
+    const render = src.match(/\{manualUrl \? <(?:p|span) className="([^"]+)"/);
+    assert.ok(render, `${file} 链接要单独渲染`);
+    assert.equal(render[1], file === 'ProviderRegionPanel.tsx'
+      ? 'text-xs leading-5 text-foreground-muted'
+      : 'w-full text-xs leading-5 text-foreground-muted', `${file} 沿用既有说明文字样式`);
+    assert.match(src, /t\('panel\.zeronews\.openFailed', \{ url: manualUrl \}\)/, `${file} 复用既有「请手动访问」文案`);
   }
 });
 
@@ -393,4 +433,3 @@ test('服务商线路标题带推荐语：推荐都用、按需选套餐、免�
   const region = read('React', 'src', 'components', 'NetworkRegions.tsx');
   assert.match(region, /t\('panel\.region\.title'\)/, '标题仍走字典，不在组件写死');
 });
-

@@ -11,6 +11,7 @@
  *  5. 路由表只有 /sync/ack，没有老的 /sync/inbox（老 App 的删除广播到不了宿主）。
  *
  * 运行：node --test test/sync.test.cjs
+ * 2026-12-19：申领一律一次性、有效期封顶 10 分钟——body 里的 reusable / 超长 ttlMs 不再生效。
  * 2026-12-05：补 IPv6 候选口径测试——关掉局域网直连仍上报、lanUrls 仍受开关管、无依赖回空。
  */
 
@@ -99,13 +100,15 @@ function makeSync({ state = STATE, ticketStore, inboxStore }) {
   });
 }
 
-function makePair(transferTickets) {
+function makePair(transferTickets, devices = null) {
   const issued = [];
   const credentials = {
     issue(instanceId, device) {
       issued.push({ instanceId, device });
       return { deviceId: device.deviceId || 'dev-1', credential: 'dshc_test', expiresAt: 1 };
     },
+    // `devices` 给了就模拟「凭据库现在还能看到这些设备」：签发设备被吊销的用例传空数组。
+    ...(devices ? { listDevices: () => devices } : {}),
   };
   const handler = createPairHandler({
     state: { ...STATE },
@@ -159,6 +162,27 @@ test('领券 → 用 ticketId 配对成功，券被用掉', async () => {
   assert.equal(issued[0].device.deviceId, 'new-phone');
   // 配成功即作废。
   assert.equal(ticketStore.resolve(INSTANCE, ticketId), null, '配对成功后券必须失效');
+});
+
+test('签发的设备被吊销后，券没过期也不能再配（走的是「撤销全部设备」那条路）', async () => {
+  resetPairLocks();
+  const ticketStore = createTransferTickets();
+  const syncH = makeSync({ ticketStore, inboxStore: createSyncInboxStore({ file: tmpFile('inbox.json') }) });
+
+  const mintReq = fakeReq({ count: 1 });
+  mintReq.__dshRecord = { deviceId: 'old-phone' };
+  const mintRes = fakeRes();
+  await syncH.handleMintTickets(null, mintReq, mintRes);
+  assert.equal(mintRes.status, 200);
+  const { ticket, ticketId } = mintRes.body.tickets[0];
+
+  // 凭据库已经看不到这台设备了：单台吊销会顺带删券，撤销全部设备走的是另一条路，靠这里兜。
+  const { handler } = makePair(ticketStore, []);
+  const sealed = sealPairRequest({ ticket, instanceId: INSTANCE, device: { deviceId: 'new-phone', name: '新手机', platform: 'ios' } });
+  const pres = fakeRes();
+  await handler(fakeReq({ instanceId: INSTANCE, sealed, ticketId }), pres);
+  assert.equal(pres.status, 401, '签发者没了，券就不能再放新设备进来');
+  assert.equal(pres.body.code, 'transfer-ticket-invalid');
 });
 
 test('换机券概况：关掉局域网直连后 IPv6 仍上报，lanUrls 仍受开关管', async () => {
@@ -239,6 +263,43 @@ test('可复用券：配成功后不作废，多台组内手机各用一次（�
   }
   assert.equal(issued.length, 3, '三台手机各得一份凭据');
   assert.equal(ticketStore.resolve(INSTANCE, ticketId), ticket, '可复用券配完仍在（到期才失效）');
+});
+
+test('申领时 body 要 reusable 也只拿到一次性票', async () => {
+  resetPairLocks();
+  const ticketStore = createTransferTickets();
+  const syncH = makeSync({ ticketStore, inboxStore: createSyncInboxStore({ file: tmpFile('inbox.json') }) });
+
+  const mintReq = fakeReq({ count: 1, reusable: true });
+  mintReq.__dshRecord = { deviceId: 'phone-a' };
+  const mintRes = fakeRes();
+  await syncH.handleMintTickets(null, mintReq, mintRes);
+  const [{ ticket, ticketId }] = mintRes.body.tickets;
+
+  const { handler } = makePair(ticketStore);
+  const first = fakeRes();
+  await handler(fakeReq({ instanceId: INSTANCE, sealed: sealPairRequest({ ticket, instanceId: INSTANCE, device: { deviceId: 'new-1' } }), ticketId }), first);
+  assert.equal(first.status, 200);
+  assert.equal(ticketStore.resolve(INSTANCE, ticketId), null, '申领时写了 reusable 也不能留下可复用券');
+
+  const second = fakeRes();
+  await handler(fakeReq({ instanceId: INSTANCE, sealed: sealPairRequest({ ticket, instanceId: INSTANCE, device: { deviceId: 'new-2' } }), ticketId }), second);
+  assert.equal(second.status, 401, '同一张券不能再配第二台手机');
+});
+
+test('申领时 ttlMs 给 24 小时也只活 10 分钟', async () => {
+  let clock = 1_000_000;
+  const ticketStore = createTransferTickets({ now: () => clock });
+  const syncH = makeSync({ ticketStore, inboxStore: createSyncInboxStore({ file: tmpFile('inbox.json') }) });
+
+  const mintRes = fakeRes();
+  await syncH.handleMintTickets(null, fakeReq({ count: 1, ttlMs: 24 * 60 * 60 * 1000 }), mintRes);
+  const [{ ticket, ticketId }] = mintRes.body.tickets;
+
+  clock += 10 * 60 * 1000 - 1;
+  assert.equal(ticketStore.resolve(INSTANCE, ticketId), ticket, '10 分钟以内仍可用');
+  clock += 2;
+  assert.equal(ticketStore.resolve(INSTANCE, ticketId), null, '超过 10 分钟就失效，24 小时 TTL 不被接受');
 });
 
 test('收件箱：按 cid 去重、按 since 读、TTL 过期', () => {

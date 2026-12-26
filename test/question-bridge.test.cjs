@@ -1,3 +1,4 @@
+// 2026-12-26：补「提问结算后通知推送出口忘掉这张卡」的用例。
 'use strict';
 
 /**
@@ -132,6 +133,35 @@ const planReview = () => ({
   agent: { session: { id: 's-1' } },
 });
 
+const cuaApproval = () => ({
+  questions: [{
+    id: 'cua-app-access',
+    question: 'Allow computer use to launch if needed, read, capture, and control Microsoft Edge?',
+    detail: 'Once allowed, the agent can view and operate this app.',
+    options: [
+      { label: 'Allow for this session' },
+      { label: 'Deny' },
+      { label: 'Always allow' },
+      { label: 'Always deny' },
+    ],
+    intent: {
+      kind: 'approval',
+      approve: 'Allow for this session',
+      reject: 'Deny',
+      remember: { approve: 'Always allow', reject: 'Always deny' },
+      // 宿主真实的 subject 还带 iconPath 这类本机路径；手机取不到，也不该跟着走。
+      subject: { name: 'Microsoft Edge', icon: 'data:image/png;base64,iVBORw0KGgo=', iconPath: '/Applications/Edge.app' },
+      display: {
+        question: { en: 'Allow computer use to launch this app?', zh: '允许智能体自动操作此应用吗？' },
+        detail: { en: 'Once allowed, the agent can view this app.', zh: '允许后，智能体将能查看并操作此应用。' },
+        approve: { en: 'Allow for this session', zh: '本会话允许' },
+      },
+      callId: 'call-cua',
+    },
+  }],
+  agent: { session: { id: 's-1' } },
+});
+
 // ── 注册姿势 ────────────────────────────────────────────────────────────────
 
 test('钩子必须 prepend + global（否则桌面开着时永远轮不到手机）', () => {
@@ -190,6 +220,38 @@ test('计划评审走同一条桥：detail（计划正文）与两个选项都�
   assert.equal(questions.pendingKind('s-1'), 'plan-review', '列表页该显示「计划评审」而不是「提问」');
 });
 
+test('Computer Use 授权：题面/说明的多语言、拒绝、记住与应用名随 intent 一起下发', async () => {
+  const { ctx, frames, watch } = setup();
+  watch('s-1');
+  void runHook(ctx, cuaApproval(), HOLD);
+  await flush();
+  const card = frames.find((frame) => frame.type === 'question/requested');
+  assert.ok(card);
+  const { intent } = card.questions[0];
+  assert.equal(intent.kind, 'approval');
+  assert.equal(intent.approve, 'Allow for this session', '手机写回宿主时要用原来的标签');
+  assert.equal(intent.reject, 'Deny');
+  assert.deepEqual(intent.remember, { approve: 'Always allow', reject: 'Always deny' });
+  assert.deepEqual(intent.subject, { name: 'Microsoft Edge', icon: 'data:image/png;base64,iVBORw0KGgo=' });
+  assert.equal(intent.display.question.zh, '允许智能体自动操作此应用吗？', '手机上要按当前语言显示，不能只给英文');
+  assert.equal(intent.display.detail.zh, '允许后，智能体将能查看并操作此应用。');
+  assert.equal('approve' in intent.display, false, '按钮文案由手机自己的译文给，不用宿主这份');
+  assert.equal(JSON.stringify(card).includes('/Applications/Edge.app'), false, '本机图标路径不外泄');
+  assert.equal(JSON.stringify(card).includes('call-cua'), false, 'host 内部 callId 不外泄');
+  assert.equal(questions.pendingKind('s-1'), 'approval', '列表页该显示「等待审批」而不是「提问」');
+});
+
+test('授权卡不带记住/应用名时也不硬编：只转宿主真给了的那几格', async () => {
+  const { ctx, frames, watch } = setup();
+  watch('s-1');
+  const request = cuaApproval();
+  request.questions[0].intent = { kind: 'approval', approve: 'Allow for this session', reject: 'Deny' };
+  void runHook(ctx, request, HOLD);
+  await flush();
+  const card = frames.find((frame) => frame.type === 'question/requested');
+  assert.deepEqual(card.questions[0].intent, { kind: 'approval', approve: 'Allow for this session', reject: 'Deny' });
+});
+
 // ── 回答 ────────────────────────────────────────────────────────────────────
 
 test('手机答了：钩子拿到同一批回答，卡当场收掉，agent 才真的往下走', async () => {
@@ -210,6 +272,30 @@ test('手机答了：钩子拿到同一批回答，卡当场收掉，agent 才�
   const resolved = frames.find((frame) => frame.type === 'question/resolved');
   assert.ok(resolved, '手机自己答完也要收卡');
   assert.equal(resolved.questionRpcId, card.rpcId, 'App 按 questionRpcId 清面板');
+});
+
+test('回执丢了以后同一道题同一份答案重发：认成已接收，不再回 409', async () => {
+  // 手机那头发完请求超时了，但答案已经交回宿主；卡已经收掉，用户再点只会从通知/侧栏回来。
+  // 这时候同一 rpcId 第二次提交必须回 accepted，否则用户看着就像第一次白点了。
+  const { ctx, frames, watch } = setup();
+  watch('s-1');
+  void runHook(ctx, ask(), HOLD);
+  await flush();
+  const card = frames.find((frame) => frame.type === 'question/requested');
+  const answer = { answers: [{ id: 'q1', selected: ['9000'] }] };
+  const first = jsonResponse();
+  await questions.handleQuestionRespond(ctx, jsonRequest({ rpcId: card.rpcId, sessionId: 's-1', answer }), first);
+  assert.equal(first.body.accepted, true);
+  const replay = jsonResponse();
+  await questions.handleQuestionRespond(ctx, jsonRequest({ rpcId: card.rpcId, sessionId: 's-1', answer }), replay);
+  assert.equal(replay.status, 200, '同一份答案重发不能回 409');
+  assert.equal(replay.body.accepted, true);
+  const changed = jsonResponse();
+  await questions.handleQuestionRespond(ctx, jsonRequest({
+    rpcId: card.rpcId, sessionId: 's-1', answer: { answers: [{ id: 'q1', selected: ['8787'] }] },
+  }), changed);
+  assert.equal(changed.status, 409, '换了答案仍按「已不在等待」处理，不能悄悄替宿主改答案');
+  watch();
 });
 
 test('回答批次必须每题恰好一条（缺一题就 400，别把半个回答交给模型）', async () => {
@@ -378,6 +464,23 @@ test('请求被取消：卡收掉，钩子按 abort 抛出（别假装成空回�
   await assert.rejects(held, /turn cancelled/);
   const resolved = frames.find((frame) => frame.type === 'question/resolved');
   assert.ok(resolved, '取消也要收卡，否则留一张点不动的卡');
+  assert.equal(resolved.expired, undefined, '普通取消不许冒充过期（那会让人以为是电脑侧收回的）');
+});
+
+test('宿主等待上限到点：收卡带上 expired，手机才说得出是「授权已过期」', async () => {
+  // 宿主从 rc.3 起给 Computer Use 的授权设了默认 30 秒上限，到点以 ASK_TIMED_OUT 撤销这一问。
+  // 手机那边只会看到卡没了：不带上这一点，它只能画成「已在别处答掉」，用户读成「没有按钮可点」。
+  const { ctx, frames, watch } = setup();
+  watch('s-1');
+  const ac = new AbortController();
+  const held = runHook(ctx, ask({ signal: ac.signal }), HOLD);
+  await flush();
+  const timeout = Object.assign(new Error('提问超时'), { name: 'UserQuestionError', code: 'ASK_TIMED_OUT' });
+  ac.abort(timeout);
+  await assert.rejects(held, /提问超时/);
+  const resolved = frames.find((frame) => frame.type === 'question/resolved');
+  assert.ok(resolved, '超时也要收卡，否则留一张点不动的卡');
+  assert.equal(resolved.expired, true, '超时要标出来，手机据此说明「授权已过期」');
 });
 
 test('换代/卸载收走挂起提问：按 ASK_ABORTED 取消，不落到 PROVIDER_ERROR', async () => {
@@ -482,4 +585,30 @@ test('挂起项没了（插件重载 / 宿主重启）时：如实 409 + 一句�
   // 一收卡就跟着卸载，用户又变成「点了没反应」。
   assert.equal(frames.filter((frame) => frame.type === 'question/resolved').length, 0, '失败时不许收卡，否则失败原因没地方显示');
   watch();
+});
+
+test('提问结算后通知推送出口忘掉这张卡', async () => {
+  questions.resetForTest();
+  const ctx = fakeCtx();
+  const cards = [];
+  const forgotten = [];
+  const notify = (sessionId, card) => { cards.push({ sessionId, card }); };
+  notify.forgetCard = (sessionId, rpcId) => { forgotten.push({ sessionId, rpcId }); };
+  questions.installQuestionBridge(ctx, notify);
+
+  void runHook(ctx, ask(), HOLD);
+  await flush();
+  const card = cards.find((item) => item.card && item.card.type === 'question/requested');
+  assert.ok(card, '绑定钩子后应先出卡');
+
+  const res = jsonResponse();
+  await questions.handleQuestionRespond(ctx, jsonRequest({
+    rpcId: card.card.rpcId,
+    sessionId: 's-1',
+    answer: { answers: [{ id: 'q1', selected: ['8787'] }] },
+  }), res);
+  assert.equal(res.status, 200);
+  assert.deepEqual(forgotten, [{ sessionId: 's-1', rpcId: card.card.rpcId }],
+    '结算要带着这张卡的 rpcId 去清推送 outbox');
+  questions.resetForTest();
 });

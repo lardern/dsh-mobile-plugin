@@ -1,3 +1,6 @@
+// 2026-12-18：宿主凭据三条（describe/set/unset）回到金标准 —— 移动端 Key 管理恢复，
+//   桥上没有这个命名空间时 `ctx.apiProxy.credentials` 是 undefined，渠道清单一进就 500。
+// 2026-12-21：读历史先打 session/page，宿主只注册 session/events 时回退（两者同 descriptor）。
 // 2026-11-27：金标准里不再包含宿主凭据的 describe/resolve/set/unset。
 // 手机模型选择改走会话能力，与桌面默认保存解耦。
 // rc.5 子代理 wire、根可用性与显式 follow 激活兼容用例。
@@ -56,6 +59,7 @@ const GOLDEN = {
   'agentPresets.remove': null, // 宿主 0.2.0 没有这个端点，如实报不支持
   'workspace.list': null, // 合成：走 workspace/follow 的 baseline 流
   'workspace.create': ['workspace', 'create', ['request']],
+  'workspace.updateEnvironment': ['workspace', 'updateEnvironment', ['request']], // 0.4 多目录：完整资源列表包在 request 里
   'workspace.rename': ['workspace', 'rename', ['request']],
   'workspace.delete': ['workspace', 'delete', ['request']],
   'workspace.archiveSession': ['workspace', 'archiveSession', ['request']],
@@ -84,6 +88,10 @@ const GOLDEN = {
   'agentTeams.setEnabled': ['agentTeams', 'setEnabled', ['agentId', 'enabled']],
   'settings.describe': ['settings', 'describe', []],  // descriptor 不收参数
   'settings.mutate': ['settings', 'mutate', []],  // inv 的默认包装；pick 出 ns/ops/expectedRevision 后仍由 inv 包成 {}
+  // 宿主 `credentials.describe(refs)` 回平表（键是引用名），set / unset 各自的 wire 名照 descriptor。
+  'credentials.describe': ['credentials', 'describe', ['refs']],
+  'credentials.set': ['credentials', 'set', ['ref', 'value']],
+  'credentials.unset': ['credentials', 'unset', ['ref']],
   'llm.providers': ['llm', 'listProviders', []],  // 宿主方法是 listProviders，不是 providers
   'account.getState': ['account', 'getState', []],
   'account.getProfile': ['account', 'getProfile', ['client']],
@@ -172,6 +180,59 @@ test('每条端点打给宿主的 namespace / method / args 键名与金标准�
     }
   }
   assert.deepEqual(mismatches, [], `端点表与金标准不一致：\n${mismatches.join('\n')}`);
+});
+
+test('宿主凭据三条：describe 的平表原样当 value 交回，set / unset 原样转发、拒绝照实上报', async () => {
+  // 「平表别多拆一层」是这块最容易写错的地方：宿主 `credentials.describe(refs)` 回的键就是
+  // 引用名本身，多包一层 `{credentials: ...}` 会让每个引用都读成「未配置」。
+  const calls = [];
+  const flat = { OFM_MY_GATEWAY_KEY: { configured: true, source: 'stored', writable: true } };
+  const api = createApiProxy({
+    get: (key) => (key === 'typertGateway'
+      ? {
+          async invoke(request) {
+            calls.push(request);
+            if (request.method === 'describe') return flat;
+            return { ok: true };
+          },
+          async stream() { return Readable.from([]); },
+        }
+      : undefined),
+    logger: { warn() {} },
+  });
+
+  const described = await api.credentials.describe({ rpcId: 'mobile', payload: { refs: ['OFM_MY_GATEWAY_KEY'] } });
+  assert.deepEqual(described, { result: { ok: true, value: flat } });
+  assert.deepEqual(calls[0].args, { refs: ['OFM_MY_GATEWAY_KEY'] });
+
+  const wrote = await api.credentials.set({ rpcId: 'mobile', payload: { ref: 'OFM_MY_GATEWAY_KEY', value: 'sk-x' } });
+  assert.deepEqual(wrote, { result: { ok: true, value: { ok: true } } });
+  assert.deepEqual(calls[1].args, { ref: 'OFM_MY_GATEWAY_KEY', value: 'sk-x' });
+
+  const cleared = await api.credentials.unset({ rpcId: 'mobile', payload: { ref: 'OFM_MY_GATEWAY_KEY' } });
+  assert.deepEqual(cleared, { result: { ok: true, value: { ok: true } } });
+  assert.deepEqual(calls[2].args, { ref: 'OFM_MY_GATEWAY_KEY' });
+
+  // 宿主拒绝写入（引用来自启动环境时就是这条）：错误码 / 原话 / details 原样进旧信封，
+  // 调用方据此把宿主原话给界面，而不是把它当成写成功。
+  const denied = createApiProxy({
+    get: (key) => (key === 'typertGateway'
+      ? {
+          async invoke() {
+            const error = new Error('凭据写入被拒');
+            error.code = 'credential/rejected';
+            error.details = { ref: 'OFM_MY_GATEWAY_KEY' };
+            throw error;
+          },
+        }
+      : undefined),
+    logger: { warn() {} },
+  });
+  const refusal = await denied.credentials.set({ rpcId: 'mobile', payload: { ref: 'OFM_MY_GATEWAY_KEY', value: 'sk-x' } });
+  assert.equal(refusal.result.ok, false);
+  assert.equal(refusal.result.error.code, 'credential/rejected');
+  assert.equal(refusal.result.error.message, '凭据写入被拒');
+  assert.deepEqual(refusal.result.error.details, { ref: 'OFM_MY_GATEWAY_KEY' });
 });
 
 test('session.prompt defaults an omitted mode to queue and preserves explicit modes', async () => {
@@ -537,6 +598,60 @@ test('external：没有本地 Session，不会打开历史与 follow 流', async
   assert.deepEqual(calls, []);
 });
 
+/**
+ * 历史读页的假网关：follow 流给出游标，`page` / `events` 按 `handlers` 回答；没列进
+ * handlers 的方法按宿主网关的真实行为抛 `gateway/method-unavailable`（收敛成 host-unavailable）。
+ */
+function historyCtx(handlers, cursor = 7) {
+  const calls = [];
+  const ctx = {
+    calls,
+    get: key => key === 'typertGateway' ? {
+      stream: async () => Readable.from([{ type: 'snapshot', cursor }]),
+      invoke: async (request) => {
+        calls.push({ method: request.method, args: request.args });
+        const handler = handlers[request.method];
+        if (!handler) throw Object.assign(new Error(`gateway 没有注册 ${request.namespace}/${request.method}`), { code: 'gateway/method-unavailable' });
+        return handler(request.args);
+      },
+    } : undefined,
+    logger: { warn() {} },
+  };
+  return ctx;
+}
+
+test('宿主只注册 session/events 时读历史回退到它，返回结构与 page 一致', async () => {
+  const event = { type: 'assistant/message', seq: 2, data: { message: { id: 'r1', role: 'assistant', content: [] } } };
+  const ctx = historyCtx({
+    events: () => ({ records: [{ type: 'event', event }], hasMore: true }),
+  });
+  const { result } = await createApiProxy(ctx).sessions.history({ payload: { sessionId: 's', maxMessages: 5, beforeSeq: 9 } });
+  assert.equal(result.ok, true, result.error && result.error.message);
+  assert.deepEqual(result.value, { events: [event], hasMore: true, cursor: 7 });
+  // 先 page（不存在）再 events；退回时带去的是同一份请求体，不需要为新名字改参数。
+  assert.deepEqual(ctx.calls.map(call => call.method), ['page', 'events']);
+  assert.deepEqual(ctx.calls[1].args.request, ctx.calls[0].args.request);
+  assert.equal(ctx.calls[1].args.request.throughSeq, 7);
+  assert.equal(ctx.calls[1].args.request.maxMessages, 5);
+  assert.equal(ctx.calls[1].args.request.beforeSeq, 9);
+});
+
+test('page 与 events 都没注册时照常报错，不静默成功', async () => {
+  const ctx = historyCtx({});
+  const { result } = await createApiProxy(ctx).sessions.history({ payload: { sessionId: 's' } });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'host-unavailable');
+  assert.match(result.error.message, /session\/events/);
+  assert.deepEqual(ctx.calls.map(call => call.method), ['page', 'events']);
+});
+
+test('page 可用时不额外打 events', async () => {
+  const ctx = historyCtx({ page: () => ({ records: [], hasMore: false }) });
+  const { result } = await createApiProxy(ctx).sessions.history({ payload: { sessionId: 's' } });
+  assert.equal(result.ok, true);
+  assert.deepEqual(ctx.calls.map(call => call.method), ['page']);
+});
+
 function mutatedBridge(fileName, before, after) {
   const fs = require('node:fs');
   const path = require('node:path');
@@ -573,4 +688,13 @@ test('变异证明：移除显式 activate 条件会被被动流断言抓住', a
   const ctx = { get: key => key === 'typertGateway' ? { stream: async call => { calls.push(call); return Readable.from([]); } } : undefined };
   for await (const _ of broken.muxFrames(ctx, { payload: { sessionId: 's' } })) {}
   assert.throws(() => assert.equal(calls.find(call => call.method === 'follow').args.request.activate, undefined));
+});
+
+test('变异证明：去掉事件回退会让只有 events 的宿主读历史失败', async () => {
+  const broken = mutatedBridge('shims.js', "page.error.code !== 'host-unavailable'", 'true');
+  const event = { type: 'assistant/message', seq: 2, data: { message: { id: 'r1', role: 'assistant', content: [] } } };
+  const ctx = historyCtx({ events: () => ({ records: [{ type: 'event', event }], hasMore: true }) });
+  const { result } = await broken.historyViaPage(ctx, { sessionId: 's' });
+  assert.throws(() => assert.deepEqual(result.result, { ok: true, value: { events: [event], hasMore: true, cursor: 7 } }));
+  assert.deepEqual(ctx.calls.map(call => call.method), ['page']);
 });

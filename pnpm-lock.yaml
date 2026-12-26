@@ -9,19 +9,19 @@ importers:
   .:
     dependencies:
       '@deepseek-ai/cordis':
-        specifier: '>=4.0.1 || >=4.0.1-rc.1 <4.0.2-0 || >=4.0.5-alpha.1 <4.0.6-0 || >=4.0.6-alpha.1 <4.0.7-0 || >=4.2.0-alpha.1 <4.2.1-0'
+        specifier: '>=4.0.1 || >=4.0.1-rc.1 <4.0.2-0 || >=4.0.5-alpha.1 <4.0.6-0 || >=4.0.6-alpha.1 <4.0.7-0 || >=4.2.0-alpha.1 <4.2.1-0 || >=4.2.2-alpha.1 <4.2.3-0'
         version: 4.0.4(@deepseek-ai/cordis-plugin-include@1.0.9)(@deepseek-ai/cordis-plugin-loader@1.0.5)
       '@deepseek-ai/dsh-client-locale':
-        specifier: ^0.1.1-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.2.3-alpha.1
+        specifier: ^0.1.1-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.2.3-alpha.1 || ^0.3.0-alpha.1 || ^0.4.0-alpha.1 || ^0.4.0-0
         version: 0.1.1-rc.2(a652302d1336faecfd9ef9157d3b7c6b)
       '@deepseek-ai/dsh-settings':
-        specifier: ^0.1.1-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.2.3-alpha.1
+        specifier: ^0.1.1-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.2.3-alpha.1 || ^0.3.0-alpha.1 || ^0.4.0-alpha.1 || ^0.4.0-0
         version: 0.1.1-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-brand@0.1.1-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-invariants@0.1.1-rc.2(@deepseek-ai/cordis@4.0.4)))(@deepseek-ai/dsh-invariants@0.1.1-rc.2(@deepseek-ai/cordis@4.0.4))(@deepseek-ai/schemastery@3.18.5)
       '@deepseek-ai/dsh-tools':
-        specifier: ^0.1.1-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.2.3-alpha.1
+        specifier: ^0.1.1-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.2.3-alpha.1 || ^0.3.0-alpha.1 || ^0.4.0-alpha.1 || ^0.4.0-0
         version: 0.2.1-rc.2(8bd63d4f327fa99af7e769a29fd46605)
       '@deepseek-ai/schemastery':
-        specifier: '>=3.18.1 || >=3.18.1-rc.1 <3.18.2-0 || >=3.18.5-alpha.1 <3.18.6-0 || >=3.18.6-alpha.1 <3.18.7-0 || >=3.20.0-alpha.1 <3.20.1-0'
+        specifier: '>=3.18.1 || >=3.18.1-rc.1 <3.18.2-0 || >=3.18.5-alpha.1 <3.18.6-0 || >=3.18.6-alpha.1 <3.18.7-0 || >=3.20.0-alpha.1 <3.20.1-0 || >=3.20.2-alpha.1 <3.20.3-0'
         version: 3.18.5
       bonjour-service:
         specifier: 1.4.4
@@ -30,17 +30,17 @@ importers:
         specifier: 1.5.4
         version: 1.5.4
       ws:
-        specifier: 8.23.1
-        version: 8.23.1
+        specifier: 8.23.2
+        version: 8.23.2
     devDependencies:
       '@deepseek-ai/dsh-host-directory-picker-browse':
-        specifier: ^0.2.1-rc.3 || ^0.2.2-rc.1 || ^0.2.3-alpha.1
+        specifier: ^0.2.1-rc.3 || ^0.2.2-rc.1 || ^0.2.3-alpha.1 || ^0.3.0-alpha.1 || ^0.4.0-alpha.1 || ^0.4.0-0
         version: 0.2.1-rc.3(@deepseek-ai/cordis@4.0.4)
       '@deepseek-ai/dsh-tool-ask-user':
-        specifier: ^0.2.1-rc.3 || ^0.2.2-rc.1 || ^0.2.3-alpha.1
+        specifier: ^0.2.1-rc.3 || ^0.2.2-rc.1 || ^0.2.3-alpha.1 || ^0.3.0-alpha.1 || ^0.4.0-alpha.1 || ^0.4.0-0
         version: 0.2.1-rc.3(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-agent@0.1.1-rc.2(ef3addd41ac5504d06aaddd7109a65cf))(@deepseek-ai/dsh-tools@0.2.1-rc.2(8bd63d4f327fa99af7e769a29fd46605))(@deepseek-ai/dsh-user-questions@0.2.1-rc.3(81f8402471ba15dcf291badae50591d3))
       '@deepseek-ai/dsh-tool-present':
-        specifier: ^0.2.1-rc.3 || ^0.2.2-rc.1 || ^0.2.3-alpha.1
+        specifier: ^0.2.1-rc.3 || ^0.2.2-rc.1 || ^0.2.3-alpha.1 || ^0.3.0-alpha.1 || ^0.4.0-alpha.1 || ^0.4.0-0
         version: 0.2.1-rc.3(29994e22569f3846fb93dc55ae9a425a)
       yaml:
         specifier: 2.9.1
@@ -62,23 +62,23 @@ importers:
         specifier: 0.1.3
         version: 0.1.3
       dsh-mobile-tailcat-darwin-arm64:
-        specifier: 1.1.11
-        version: 1.1.11
+        specifier: 1.1.14
+        version: 1.1.14
       dsh-mobile-tailcat-darwin-x64:
-        specifier: 1.1.11
-        version: 1.1.11
+        specifier: 1.1.14
+        version: 1.1.14
       dsh-mobile-tailcat-linux-arm64:
-        specifier: 1.1.11
-        version: 1.1.11
+        specifier: 1.1.14
+        version: 1.1.14
       dsh-mobile-tailcat-linux-x64:
-        specifier: 1.1.11
-        version: 1.1.11
+        specifier: 1.1.14
+        version: 1.1.14
       dsh-mobile-tailcat-win32-arm64:
-        specifier: 1.1.11
-        version: 1.1.11
+        specifier: 1.1.14
+        version: 1.1.14
       dsh-mobile-tailcat-win32-x64:
-        specifier: 1.1.11
-        version: 1.1.11
+        specifier: 1.1.14
+        version: 1.1.14
 
 packages:
 
@@ -819,33 +819,33 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  dsh-mobile-tailcat-darwin-arm64@1.1.11:
-    resolution: {integrity: sha512-N46wLpKtYwvBY9YAdessb5Gevch1k8jwRJwDb6GD9yPQseV5N/2dAu9CB/hl/2FJmopAslIwXDh5kD0BdQvvLw==}
+  dsh-mobile-tailcat-darwin-arm64@1.1.14:
+    resolution: {integrity: sha512-5QUR7lUb/z9wdWfy1FwQWUwqkEqzMwlvkxd9/RtCxO/hlo+r7Qy6zISwTgG3hTUWezn4Jld+jgpGTnNGP4EP6A==}
     cpu: [arm64]
     os: [darwin]
 
-  dsh-mobile-tailcat-darwin-x64@1.1.11:
-    resolution: {integrity: sha512-ftBAWxJtQZx4px0PV64Sbmd/nl0s0q+EyK/7ZZXiMLs2JtP3qweK+ix2BZ6nJ5LuM8NzCNEoFlBFT7jR0+Szww==}
+  dsh-mobile-tailcat-darwin-x64@1.1.14:
+    resolution: {integrity: sha512-yYjLVWhGQH9qwnBVNu0wr2VmPjCZ041P2bJjlyRDWd61E9gdKX/I6SkXZlsDJKOyOhEIUpnId4UZZRYPZHb3PA==}
     cpu: [x64]
     os: [darwin]
 
-  dsh-mobile-tailcat-linux-arm64@1.1.11:
-    resolution: {integrity: sha512-ZP0bb5fSPD0XXEUnZTxTG9MDLfgF4iRUtllgMQIdMRiDqZDDtpCnBMi2oh4pfnO08B278ne8IjNiJZGCPi0CJQ==}
+  dsh-mobile-tailcat-linux-arm64@1.1.14:
+    resolution: {integrity: sha512-QgHDHB3UD6pjhSVk9ILT5Pfn5VlGicbbw++4+yH/I7rv82CbFgIK0m7nWV4H7J/OBXh72ULNk0deO7jcN8Vx5w==}
     cpu: [arm64]
     os: [linux]
 
-  dsh-mobile-tailcat-linux-x64@1.1.11:
-    resolution: {integrity: sha512-d2Wcl+KZkDORNQShAPPLHW1bJr/g2OczEuxc6633gBlkW+1NPtAF8zfvgjD4ymAJ7pmeAOaIsvoIoZzWW+GurA==}
+  dsh-mobile-tailcat-linux-x64@1.1.14:
+    resolution: {integrity: sha512-wj0ItR52w7H8A3TF1MBXFXXa7jzQS4/zHvghPSCWCo0go6jbtYXGAKuv9AALoM1I96CvAajw83dAxGsihAJ3CA==}
     cpu: [x64]
     os: [linux]
 
-  dsh-mobile-tailcat-win32-arm64@1.1.11:
-    resolution: {integrity: sha512-pnQwmc9K9Wa67OZZW+xJJbcP3FalT4wzSWRdvsn5Em9O9S39pTv66XTydWf+8RzVuopSyIe+a3KTWDBgQxQMMA==}
+  dsh-mobile-tailcat-win32-arm64@1.1.14:
+    resolution: {integrity: sha512-kJC6dNiOiR8HVWeHNhEtFzoIhd/njDOHvA+y9netIESsui/ft4dqgncp/amPosbwRv0DQQOkeFBAiqtZ58lUrA==}
     cpu: [arm64]
     os: [win32]
 
-  dsh-mobile-tailcat-win32-x64@1.1.11:
-    resolution: {integrity: sha512-dAnXUKfUAuCVLbUHcbPYiaJFwodLtmC820kT3aR0sXNFAGxcL++mZSbWuz6/aJPljdH8TlJeT8snSmD/WeJQVw==}
+  dsh-mobile-tailcat-win32-x64@1.1.14:
+    resolution: {integrity: sha512-OpocZg47f+bYRRls+rJqNQchIYjPmDwYr/bAPVg+zrub/90HsJ346bW/yUu5X8VQbUy/FOrxBCjE+g3WuIusfg==}
     cpu: [x64]
     os: [win32]
 
@@ -967,8 +967,8 @@ packages:
     resolution: {integrity: sha512-r6lPcBGxZXlIcymEu7InxDMhdW0KDxpLgoFLcguasxCaJ/SOIZwINatK9KY/tf+ZrlywOKU0UDj3ATXUBfxJXA==}
     engines: {node: '>=8'}
 
-  ws@8.23.1:
-    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
+  ws@8.23.2:
+    resolution: {integrity: sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -1138,7 +1138,7 @@ snapshots:
       '@deepseek-ai/dsh-session': 0.1.1-rc.2(4d918a6910e7651ad06b22d415937121)
       '@deepseek-ai/dsh-tools': 0.2.1-rc.2(8bd63d4f327fa99af7e769a29fd46605)
       '@deepseek-ai/schemastery': 3.18.5
-      ws: 8.23.1
+      ws: 8.23.2
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
@@ -1780,22 +1780,22 @@ snapshots:
   dsh-mobile-shell-win32-x64@0.1.3:
     optional: true
 
-  dsh-mobile-tailcat-darwin-arm64@1.1.11:
+  dsh-mobile-tailcat-darwin-arm64@1.1.14:
     optional: true
 
-  dsh-mobile-tailcat-darwin-x64@1.1.11:
+  dsh-mobile-tailcat-darwin-x64@1.1.14:
     optional: true
 
-  dsh-mobile-tailcat-linux-arm64@1.1.11:
+  dsh-mobile-tailcat-linux-arm64@1.1.14:
     optional: true
 
-  dsh-mobile-tailcat-linux-x64@1.1.11:
+  dsh-mobile-tailcat-linux-x64@1.1.14:
     optional: true
 
-  dsh-mobile-tailcat-win32-arm64@1.1.11:
+  dsh-mobile-tailcat-win32-arm64@1.1.14:
     optional: true
 
-  dsh-mobile-tailcat-win32-x64@1.1.11:
+  dsh-mobile-tailcat-win32-x64@1.1.14:
     optional: true
 
   emoji-regex@8.0.0: {}
@@ -1906,7 +1906,7 @@ snapshots:
       string-width: 4.2.0
       strip-ansi: 6.0.0
 
-  ws@8.23.1: {}
+  ws@8.23.2: {}
 
   y18n@4.0.3: {}
 

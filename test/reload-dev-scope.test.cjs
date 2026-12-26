@@ -140,6 +140,26 @@ test('默认那条路必须走打包 + 改依赖声明 + 运行时 pnpm 安装',
   assert.match(source, /reload-implementation/, '两条路都要触发就地重载');
 });
 
+test('agent 目录是 CJS 时不再误报重启；只有它退回 ESM 才提示', () => {
+  // agent 目录自带 type:commonjs 后，改这些口就地重载就能生效，脚本不该再骗用户重启。
+  // 只有那份 package.json 丢失、agent 退回 ESM 时，才提示重启。
+  assert.match(source, /agentIsEsm/, '按 agent/package.json 的 type 判断是否 ESM');
+  assert.match(source, /agentPkg\.type !== 'commonjs'/, 'commonjs 不算 ESM');
+  assert.match(source, /agentIsEsm\s*\n\s*\?/, '只有 ESM 时才把改动的 agent 文件列入警告');
+  assert.match(source, /请重启一次 DSH，让它们真正换上/, 'ESM 口仍要有重启提示');
+  const warnBlock = source.slice(source.indexOf('let agentIsEsm'), source.indexOf('main().catch'));
+  assert.match(warnBlock, /if \(run\.shellTouched\.length \|\| agentEsmTouched\.length\)/);
+  assert.match(warnBlock, /\} else \{[\s\S]*不用重启 DSH/);
+});
+
+test('缺重载接口时的提示要说准：一次性启用门槛，不是这次改了外壳', () => {
+  // 401/404 是「当前进程启动时还没有这条路由」，属一次性启用，重启一次后一劳永逸。
+  // 旧措辞只说「必须重启」，让人误以为每次改插件都要重启，反复扯皮。
+  assert.match(source, /一次性启用门槛/, '要说清这是一次性门槛');
+  assert.match(source, /这不是因为这次改了外壳/, '不能让人误以为是改动碰了外壳');
+  assert.match(source, /以后改非外壳代码只跑这个脚本就生效，不用再重启/, '要说准重启后的效果');
+});
+
 test('前端源码比面板产物新时必须先重建，再打包安装（别把旧页面装进 profile）', () => {
   // 判据是修改时间而不是「调用方有没有提醒」：React/src 比 lib/panel/index.html 新就重建。
   assert.match(source, /function panelIsStale\(\)/, '没有「产物是否比源码旧」的判据');
@@ -186,16 +206,18 @@ test('--only 只收包白名单里的路径：构建源码 / 测试 / 包外的�
     }
   };
 
+  // 助手漂移是另一道闸：这些用例只验包白名单，统一显式放行旧助手，别让无关检查盖住原因。
+  const NATIVE_OK = '--allow-stale-native';
   try {
-    const outside = runScript(['--only', 'React/src/demo/host.ts', '--dry-run']);
+    const outside = runScript(['--only', 'React/src/demo/host.ts', '--dry-run', NATIVE_OK]);
     assert.notEqual(outside.code, 0, 'React/ 里的文件不在包白名单里，必须拒掉');
     assert.match(outside.out, /白名单/, '拒掉时要说明原因（不在包白名单里）');
 
-    const missing = runScript(['--only', 'lib/pack-excludes-me.js', '--dry-run']);
+    const missing = runScript(['--only', 'lib/pack-excludes-me.js', '--dry-run', NATIVE_OK]);
     assert.notEqual(missing.code, 0, '仓库里没有的路径必须拒掉');
     assert.match(missing.out, /仓库里没有这个文件/);
 
-    const inside = runScript(['--only', 'lib/impl.js', '--dry-run']);
+    const inside = runScript(['--only', 'lib/impl.js', '--dry-run', NATIVE_OK]);
     assert.equal(inside.code, 0, '包里有的文件要能走这条快路');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });

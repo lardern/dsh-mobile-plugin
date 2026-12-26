@@ -1,3 +1,5 @@
+// 本次改动：授权码过期单列，指向到控制台重新生成授权码；变异证明回退到通配 expired 必须转红。
+// 2026-12-15：交互终端 + OSC 8 控制码这段 usage 原文不再透传，翻成可操作中文。
 // 2026-11-29：permission denied 不再误报成设备名额满 / 管理员拒绝，单列本机目录不可写提示。
 // ZeroNews 登录报错分类：本机目录权限与控制台准入是两回事，其余分类行为保持原样。
 'use strict';
@@ -32,6 +34,30 @@ test('原有 denied 分类不变：仍说设备未被允许接入、去控制台
   assert.notEqual(friendlyAuthError('denied'), friendlyAuthError('permission denied'));
 });
 
+test('授权码过期单列：指向到控制台重新生成授权码，不再说重新发起登录', () => {
+  for (const raw of ['授权码校验失败、已过期', '授权码已失效', 'auth code expired', 'authtoken expired']) {
+    const hint = friendlyAuthError(raw);
+    assert.match(hint, /重新生成授权码/, `${raw} 要指向重新生成授权码`);
+    assert.match(hint, /重置本机设置后粘新的再连/, `${raw} 要给「重置后粘新码」的下一步`);
+    assert.doesNotMatch(hint, /重新发起登录/, `${raw} 不能指向重新登录`);
+  }
+  // 登录确认过期还是它自己的动作，别被授权码那句吃掉。
+  assert.match(friendlyAuthError('login expired'), /重新发起登录/, '登录确认过期仍说重新发起登录');
+  assert.match(loginErrorHint('expired'), /重新发起登录/, '枚举 expired 不变');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'zeronews', 'login-error.cjs'), 'utf8');
+  const atAuthCode = source.indexOf('return HINTS.authCodeExpired;');
+  const atExpired = source.indexOf('return HINTS.expired;');
+  assert.ok(atAuthCode > 0 && atAuthCode < atExpired, '授权码分支必须排在通配 expired 之前');
+  // 变异证明：抹掉授权码分支，回到通配 expired 后必须转红（授权码过期不再指向重新生成）。
+  const load = (code) => {
+    const mod = { exports: {} };
+    new Function('module', 'exports', code)(mod, mod.exports);
+    return mod.exports;
+  };
+  const mutated = source.replace(/if \(isAuthCodeExpired\(key\)\) return HINTS\.authCodeExpired;\n/, '');
+  assert.doesNotMatch(load(mutated).friendlyAuthError('授权码校验失败、已过期'), /重新生成授权码/, '抹掉该分支后守卫必须转红');
+});
+
 test('原有 quota / expired / invalid / failed 分类不变', () => {
   assert.match(friendlyAuthError('client count limit reached for this plan'), /名额|一台设备/);
   assert.match(loginErrorHint('quota_exceeded'), /名额|一台设备/);
@@ -44,6 +70,21 @@ test('原有 quota / expired / invalid / failed 分类不变', () => {
   assert.equal(loginErrorHint('something unknown'), '登录失败：something unknown', '枚举兜底原样带出');
 });
 
+test('客户端起不来（被系统拦）：归到启动失败可操作提示，且先于目录权限', () => {
+  for (const raw of ['could not start login', 'could not start login: EACCES: permission denied',
+    'An Application Control policy has blocked this file', 'could not start login: UNKNOWN: spawn ENOENT']) {
+    const hint = friendlyAuthError(raw);
+    assert.match(hint, /智能应用控制|启动失败|Cloudflare/, `${raw} 要提示系统拦 / 换快隧道`);
+    assert.doesNotMatch(hint, /工作目录不可写/, `${raw} 不能被当成目录权限`);
+  }
+  const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'zeronews', 'login-error.cjs'), 'utf8');
+  const atStart = source.indexOf('return HINTS.start;');
+  const atWorkdir = source.indexOf('return HINTS.workdir;');
+  assert.ok(atStart > 0 && atStart < atWorkdir, '启动失败分支必须排在目录权限之前');
+  const mutated = source.replace(/if \(\/could not start login[^\n]*HINTS\.start;/, '');
+  assert.doesNotMatch(mutated, /return HINTS\.start;/, '抹掉该分支后守卫必须转红');
+});
+
 test('变异证明：把 permission denied 分支还原成 denied，守卫必须转红', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'zeronews', 'login-error.cjs'), 'utf8');
   assert.match(source, /return HINTS\.workdir;/, '本机目录提示要在分类表里');
@@ -52,4 +93,17 @@ test('变异证明：把 permission denied 分支还原成 denied，守卫必须
   assert.ok(atWorkdir > 0 && atWorkdir < atDenied, '本机目录分支必须排在通用 denied 之前');
   const mutated = source.replace(/if \(\/permission denied[^\n]*HINTS\.workdir;/, '');
   assert.doesNotMatch(mutated, /return HINTS\.workdir;/, '抹掉该分支后守卫必须转红');
+});
+
+test('交互终端 usage 原文翻成中文提示，不再把整段英文甩给用户', () => {
+  const raw = '→ 请点击或复制下面登录 URL 链接 |8;;https://user.zeronews.cc/cli/login?code=abc \ Error: '
+    + 'login requires an interactive terminal; complete authorization in a Terminal session '
+    + 'Usage: zeronews login [flags] Flags: --client string Global Flags: --workdir string';
+  const hint = friendlyAuthError(raw);
+  assert.match(hint, /交互式终端|重新点|登录好/, '给出能照做的下一步');
+  assert.doesNotMatch(hint, /Usage:|interactive terminal|zeronews login \[flags\]/, '英文 usage 不许透传');
+  assert.match(loginErrorHint(raw), /交互式终端/, '枚举兜底入口也走同一句');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'zeronews', 'login-error.cjs'), 'utf8');
+  const mutated = source.replace(/if \(\/interactive terminal[^\n]*HINTS\.interactive;/, '');
+  assert.doesNotMatch(mutated, /return HINTS\.interactive;/, '抹掉该分支后守卫必须转红');
 });

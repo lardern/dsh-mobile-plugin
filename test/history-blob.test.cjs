@@ -29,7 +29,12 @@ const {
   isBlobEligible,
   buildBlobPuts,
 } = require('../lib/mirror/history-blob.cjs');
-const { createMirrorPusher } = require('../lib/mirror/pusher.cjs');
+const {
+  createMirrorPusher,
+  BLOB_TTL_DEFAULT_MS,
+  BLOB_RENEW_INTERVAL_MS,
+  renewIntervalMsOf,
+} = require('../lib/mirror/pusher.cjs');
 
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 const newHk = () => crypto.randomBytes(32).toString('base64url');
@@ -214,6 +219,153 @@ test('没有 HK 时镜像照推、但一条 blobPut 都不发（关/无钥行为
   const { pushed, blobs } = await pushOnce({ getHistoryKey: () => '' });
   assert.ok(pushed.length > 0, '没有 HK 不许影响镜像推送');
   assert.equal(blobs.length, 0, '没有 HK 时不该发任何 blobPut');
+});
+
+/* ── 静置 blob 的续期：不重传正文，只把中转那条的 TTL 推到现在 ─────── */
+
+test('静置会话按 TTL/3 补 creds-only 续期，内容没变不重传正文', async () => {
+  assert.equal(BLOB_TTL_DEFAULT_MS, 7 * 24 * 60 * 60 * 1000, '跟的是中转 BLOB_TTL_SECONDS 的默认值');
+  assert.equal(BLOB_RENEW_INTERVAL_MS, Math.floor(BLOB_TTL_DEFAULT_MS / 3), '续期节拍是 TTL 的 1/3');
+
+  const previousHome = process.env.DSH_HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-history-blob-renew-'));
+  process.env.DSH_HOME = home;
+  try {
+    const blobs = [];
+    const hk = newHk();
+    const pusher = createMirrorPusher({
+      ctx: fakeCtx({ items: [mkItem({ sessionId: 'sess-idle', running: true, updatedAt: Date.now() })] }),
+      tunnelConnected: () => true,
+      getSidecar: () => ({
+        pushSync: async () => {},
+        pushBlob: async (frame) => { blobs.push(frame); },
+      }),
+      credentialDigests: () => [{ hash: sha256('dshc_x') }],
+      getHistoryKey: () => hk,
+      // 测试缝：把节拍压到几毫秒，隔一会儿再推同一份内容就该补一发续期。
+      blobRenewIntervalMs: 5,
+    });
+    await pusher.pushMirror();
+    await flush();
+    assert.equal(blobs.filter((frame) => frame.cipher !== '').length, 1, '第一次推的是正文');
+    assert.equal(blobs.find((frame) => frame.cipher !== '').key, 'sess-idle');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // 同一份内容再推一次：清单/正文都判重跳过，但 blob 那一轮要补续期。
+    await pusher.pushMirror(['sess-idle']);
+    await flush();
+    assert.equal(blobs.filter((frame) => frame.cipher !== '').length, 1, '正文只传过第一次，续期不重传');
+    const renewals = blobs.filter((frame) => frame.cipher === '');
+    assert.ok(renewals.length >= 1, '内容没变也要把中转那条的计时推到现在');
+    assert.deepEqual(renewals[renewals.length - 1], {
+      scope: 'messages',
+      key: 'sess-idle',
+      creds: [sha256('dshc_x')],
+      cipher: '',
+    }, '续期只换元数据（空 cipher），不重传正文');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previousHome;
+  }
+});
+
+test('离上次推送还没到一个续期节拍时，不补发 creds-only', async () => {
+  const previousHome = process.env.DSH_HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-history-blob-renew-off-'));
+  process.env.DSH_HOME = home;
+  try {
+    const blobs = [];
+    const hk = newHk();
+    const pusher = createMirrorPusher({
+      ctx: fakeCtx({ items: [mkItem({ sessionId: 'sess-fresh', running: true, updatedAt: Date.now() })] }),
+      tunnelConnected: () => true,
+      getSidecar: () => ({
+        pushSync: async () => {},
+        pushBlob: async (frame) => { blobs.push(frame); },
+      }),
+      credentialDigests: () => [{ hash: sha256('dshc_x') }],
+      getHistoryKey: () => hk,
+    });
+    await pusher.pushMirror();
+    await flush();
+    await pusher.pushMirror(['sess-fresh']);
+    await flush();
+    assert.equal(blobs.length, 1, '默认节拍是 TTL/3，一轮之内的重复推送不该续期');
+    assert.notEqual(blobs[0].cipher, '');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previousHome;
+  }
+});
+
+test('续期节拍按中转回执的 TTL 现算：TTL/3 再退余量，读不到才退回默认 7 天', () => {
+  assert.equal(renewIntervalMsOf(null), BLOB_RENEW_INTERVAL_MS, '读不到 TTL（老中转 / 还没注册）用默认档');
+  assert.equal(renewIntervalMsOf(undefined), BLOB_RENEW_INTERVAL_MS);
+  assert.equal(renewIntervalMsOf(0), BLOB_RENEW_INTERVAL_MS);
+  assert.equal(renewIntervalMsOf(-5), BLOB_RENEW_INTERVAL_MS);
+  // 7 天档：TTL/3 再退 1 小时余量，绝不正好卡在 TTL/3。
+  assert.equal(renewIntervalMsOf(7 * 24 * 60 * 60), Math.floor(BLOB_TTL_DEFAULT_MS / 3) - 60 * 60 * 1000);
+  assert.ok(renewIntervalMsOf(7 * 24 * 60 * 60) < Math.floor(BLOB_TTL_DEFAULT_MS / 3));
+  // 短 TTL：余量按 TTL/10 走，节拍跟着中转的配置缩，不会「续期晚于过期」。
+  assert.equal(renewIntervalMsOf(600), Math.floor(600 * 1000 / 3) - 60 * 1000);
+  assert.equal(renewIntervalMsOf(60), 14_000);
+  // 再短也不能把节拍算成 0（否则每轮都续期）。
+  assert.equal(renewIntervalMsOf(0.6), 1000);
+});
+
+test('pusher 用 sidecar 交上来的 TTL 定续期节拍（不回退默认 7 天）', async () => {
+  const previousHome = process.env.DSH_HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-history-blob-ttl-'));
+  process.env.DSH_HOME = home;
+  try {
+    const blobs = [];
+    const hk = newHk();
+    // TTL 3 秒 → 节拍 = max(1s, 3s/3 − 余量) = 1 秒。写死 7 天时这一发永远不会续期。
+    const pusher = createMirrorPusher({
+      ctx: fakeCtx({ items: [mkItem({ sessionId: 'sess-ttl', running: true, updatedAt: Date.now() })] }),
+      tunnelConnected: () => true,
+      getSidecar: () => ({
+        pushSync: async () => {},
+        pushBlob: async (frame) => { blobs.push(frame); return { ok: true, credsOnly: true }; },
+      }),
+      credentialDigests: () => [{ hash: sha256('dshc_x') }],
+      getHistoryKey: () => hk,
+      blobTtlSeconds: () => 3,
+    });
+    await pusher.pushMirror();
+    await flush();
+    assert.equal(blobs.filter((frame) => frame.cipher !== '').length, 1, '第一轮推正文');
+    assert.equal(blobs.filter((frame) => frame.cipher === '').length, 0, '刚推过的条目不该立刻续期');
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await pusher.pushMirror(['sess-ttl']);
+    await flush();
+    assert.equal(blobs.filter((frame) => frame.cipher !== '').length, 1, '续期不重传正文');
+    assert.ok(blobs.some((frame) => frame.cipher === ''), '按中转给的 TTL 到点就要补 creds-only');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previousHome;
+  }
+});
+
+test('TTL 接线：注册回执 ttlSeconds → tunnel.blobTtlSeconds → 侧车状态 → pusher', () => {
+  const worker = fs.readFileSync(path.join(__dirname, '..', 'lib', 'sidecar-facade-worker.cjs'), 'utf8');
+  assert.equal(
+    worker.split('blobTtlSeconds: blobTtlSeconds()').length - 1,
+    2,
+    '状态有两条出口（轮询 /status 与即时 publishState），两处都要带出 TTL',
+  );
+  assert.ok(
+    worker.includes('Number(tunnel.blobTtlSeconds)'),
+    '侧车要从 tunnel.js 归一好的 tunnel.blobTtlSeconds 取值（字段名是两侧约定）',
+  );
+  const implSource = fs.readFileSync(path.join(__dirname, '..', 'lib', 'impl.js'), 'utf8');
+  assert.ok(
+    implSource.includes('blobTtlSeconds: () => sidecarLifecycle.getSnapshot()?.tunnel?.blobTtlSeconds ?? null'),
+    '镜像推送的装配没把 TTL 取值器接上，pusher 永远只会用默认 7 天',
+  );
 });
 
 /* ── 缺导出时的自保：一轮里只留一行诊断，镜像照推 ─────────────────── */

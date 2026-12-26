@@ -1,7 +1,11 @@
+// 本次改动：ZeroNews 状态补 errorReason / publicReachable，面板据此显示「已连接但外网不通」。
+// 2026-12-21：自检契约补 portRulesUnreadable（端口规则读不到，程序级结论仍有效；老宿主可缺）。
+// 本次改动：直连回环探测的等待放宽到 12 秒，比宿主自己的 6 秒探测多留一倍余量。
 // 2026-12-10：Cloudflare 状态补首次下载字节数（downloadedBytes / totalBytes），面板据此报进度。
 // 2026-12-07：回环探针契约加 browser-disabled（宿主禁止浏览器访问），与端口被抢分开。
 // 2026-12-01：中文界面优先显示宿主给的具体原因，不再一律收成「请求参数不对」。
-// 2026-11-30：二维码勾选预览的五类 token 与 URL 收在这里，放大弹窗与宿主 ?include= 同一套词。
+// 2026-12-18：勾选 token 增加服务商 / Cloudflare，和宿主 ?include= 同一套词。
+// 2026-11-30：二维码勾选预览的 token 与 URL 收在这里，放大弹窗与宿主 ?include= 同一套词。
 // 2026-11-28：报错按错误码/中文原文取词，外文界面不再冒宿主给的中文。
 // 2026-11-28：状态契约与配置补丁补 `ipVersionPolicy`（出站协议族：auto / ipv4-first / ipv4-only）。
 // 2026-11-25：状态契约补回环入口端口、绕开标记、冲突形态与兜底原因码（老宿主缺格按缺省）。
@@ -83,6 +87,10 @@ export type TunnelSnapshot = {
   /** 命中中转的拒绝文案时才出现，见 ../lib/relay/status.js 的 TUNNEL_ADMISSION。 */
   instanceNotAllowed?: boolean
   admissionHint?: 'register-secret' | 'instance-allowlist'
+  /** 激活码填了没有。**只报布尔、不回显值** —— 面板据此提示「先填激活码」，拿不到码本身。 */
+  licenseSet?: boolean
+  /** 这一轮被中转的限制模式挡下来了（缺码 / 码不对 / 已吊销）。老宿主没有这一格，按 false。 */
+  licenseRequired?: boolean
 }
 
 /**
@@ -156,6 +164,10 @@ export type ZeroNewsStatus = {
   error: string
   /** 这个错误还值不值得自动重试；false 表示配额满 / 被拒 / token 冲突这类确定性错误。 */
   retryable?: boolean
+  /** 可识别的错误子类：public-dead（公网入口打不开、正在重启）/ public-dead-final（重启用完已停手）。 */
+  errorReason?: string
+  /** 公网入口真探结论：null 未知 / true 通 / false 打不通。 */
+  publicReachable?: boolean | null
   /** 这台机器的客户端有没有账户身份（token 写过 / 以前登录过）：面板据此决定还显不显示粘贴框。 */
   configured?: boolean
 }
@@ -301,6 +313,11 @@ export type StatusView = {
   /** 最近一次扫码签发绑定凭据的时间；0 表示尚未绑定，不随手动换码更新。 */
   lastPairingAt?: number
   relayUrl: string
+  /**
+   * 完整的中转地址清单（`relayUrls[0]` 恒等于 `relayUrl`，见 docs/relay-multi-address.md）。
+   * 老宿主没有这一格，按单条处理；面板保存时要原样带回，别把备用地址删掉。
+   */
+  relayUrls?: string[]
   name: string
   pairingPolicy: PairingPolicy
   lanPortFixed?: boolean
@@ -487,16 +504,31 @@ export type PairingInfo = {
   pairingCode: string
   lanPort: number
   lanPortAdjusted: boolean
-  /** 这次取码有没有顺带开出一条隧道段；老宿主没有这个字段。 */
+  /** 老宿主曾把临时隧道段塞进码里；现在不再进码，这一格保留给旧面板的续码逻辑。 */
   tailcat?: PairingTailcat | null
+  /** 这张码里带的 http/tcp 服务商线路（含 Cloudflare）。 */
+  routes?: PairingRoute[]
+  /** 这张码里的公网 IPv6 直连候选。 */
+  ipv6Candidates?: string[]
+  /** 手填直连地址；没填时是空串。 */
+  directUrl?: string
+  /** 手填 TCP 直连目标；没填时是空串。 */
+  tcpUrl?: string
   svg: string
 }
 
+/** 二维码里一条可扫码直拨的服务商线路。 */
+export type PairingRoute = {
+  url: string
+  transport: 'http' | 'tcp'
+  name?: string
+}
+
 /**
- * 放大弹窗左侧五类勾选的 token，顺序就是界面上的顺序。宿主按同一组词解析 `?include=`；
+ * 放大弹窗左侧勾选的 token，顺序就是界面上的顺序。宿主按同一组词解析 `?include=`；
  * 全选时不带参数，宿主生成的码与没有这个功能时逐字一致。
  */
-export const PAIRING_QR_KEYS = ['relay', 'lan', 'direct', 'ipv6', 'tcp'] as const
+export const PAIRING_QR_KEYS = ['relay', 'lan', 'direct', 'ipv6', 'tcp', 'provider', 'cloudflare'] as const
 export type PairingQrKey = (typeof PAIRING_QR_KEYS)[number]
 
 /** 勾选集合 → 取码 URL。空集合由调用方挡住，不发请求；全选不带参数。 */
@@ -699,6 +731,11 @@ export type PortCheck = {
 export type ConfigPatch = {
   /** 自建中转的注册密钥（宿主侧 `TUNNEL_REGISTER_SECRET` 的对偶值）。空串=不改动，别带。 */
   registerSecret?: string
+  /**
+   * 中转控制台限制模式的激活码。**空串是合法值**（= 清掉），与上面的 `registerSecret` 不同：
+   * 宿主从不在任何读接口回显它，面板只知道填没填（`tunnel.licenseSet`）。
+   */
+  license?: string
   relayUrl?: string
   /** 中转地址清单（宿主保留字段）。 */
   relayUrls?: string[]
@@ -803,6 +840,12 @@ export type SelfCheck = {
     appPath: string
     /** 读不到时的原因；`null` = 读到了。 */
     reason: null | 'unsupported' | 'no-command' | 'timeout' | 'no-permission' | 'parse-failed'
+    /**
+     * Windows 端口规则（`Get-NetFirewallPortFilter`）读不到：非管理员读 ActiveStore 会被拒。
+     * `true` = 程序级结论仍有效，但端口规则是「不知道」；`false` = 读到了；`null` = 整段没查成。
+     * 老宿主没有这一格。
+     */
+    portRulesUnreadable?: boolean | null
   }
   mobile: {
     /** 最近一次手机上真的来过（毫秒，0 = 从来没来过）。 */
@@ -1063,6 +1106,20 @@ export type CloudflareNamedStatus = {
   hostname: string
   tunnelId: string
   localPort: number
+  /** 只读探测到的系统级（systemd）托管隧道；老宿主没有这一格。 */
+  external?: ExternalTunnelStatus | null
+}
+
+export type ExternalTunnelStatus = {
+  supported: boolean
+  unit: string
+  active: boolean
+  state: string
+  subState: string
+  pid: number | null
+  since: string | null
+  cachedAt: number
+  error: string | null
 }
 
 /** 命名隧道的回复：成功摊状态，失败给 { code, message }。 */
@@ -1226,7 +1283,8 @@ export function frpConfig(): Promise<{ ok: boolean; config: string }> {
 
 /** 宿主体检直连地址是否绕回本机（`POST /api/relay/probe-direct`）：回 service + instanceId。 */
 export function probeDirect(url: string): Promise<{ ok: boolean; ms: number | null; service?: string; instanceId?: string; apiVersion?: number }> {
-  return apiPost('/api/relay/probe-direct', { url }, { timeoutMs: 6_000 })
+  // 宿主自己最多等 6 秒；面板若也等 6 秒，慢一次的响应会先被面板掐掉，误报成红。
+  return apiPost('/api/relay/probe-direct', { url }, { timeoutMs: 12_000 })
 }
 
 /**

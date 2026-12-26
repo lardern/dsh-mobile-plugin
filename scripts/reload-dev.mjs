@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// 端口发现必须认完整控制面：半壳只答 status，选错会把重载的 404 误判成「要重启 DSH」。
 // 开发安装包携带本机已编译的桌面隧道助手，重载与重启使用同一份产物。
 /**
  * 开发机：把仓库里的插件改动**装进 profile**，再让它**就地重新装载**（不重启 DSH）。
@@ -10,11 +11,15 @@
  * 自带的 pnpm 装一遍 → 就地重载，装完盘上那份就是声明的那一份。profile 是 hoisted 布局、
  * `realpath` 不变，所以装完不用重启。
  *
- * 换得掉 `lib/impl.js` 及它 require 进来的一切；换不掉**外壳自己**（`lib/index.js` +
- * `lib/shell/*`），它们在进程启动时被 Node 缓存。`--only` 只拷指定文件、不落安装声明，
- * 重启会退回声明里那一份。端口默认扫本机监听端口，挑答得出 `/api/relay/status` 的宿主。
+ * 换得掉 `lib/impl.js` 及它 require 进来的 **CJS** 子模块；换不掉**外壳自己**（`lib/index.js`
+ * + `lib/shell/*`）和 `lib/agent/*.js` 这类被 createRequire 加载的 **ESM 子模块** —— Node
+ * 26 下 require(esm) 进的是 ESM 映射，清 require.cache 清不到，同 realpath 覆盖后仍跑旧代。
+ * 所以改了 agent 口必须重启一次 DSH（正式 OTA 换新目录 realpath 不受影响，只坑开发态）。
+ * `--only` 只拷指定文件、不落安装声明，重启会退回声明里那一份。端口默认扫本机监听端口，
+ * 挑同时答得出 `/api/relay/status` 与 `/api/relay/update/status` 的完整控制面（半壳只答前者）。
  *
- * 用法：`--dry-run` 只看会做什么、`--only <文件…>` 只推几个文件、`--port <端口>` 指定宿主。
+ * 用法：`--dry-run` 只看会做什么、`--only <文件…>` 只推几个文件、`--port <端口>` 指定宿主、
+ * `--allow-stale-native` 明确承认本机助手产物是旧的（默认会拦住）。
  */
 
 import fs from 'node:fs'
@@ -23,6 +28,7 @@ import os from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { describeDrift, verifyReload } from './lib/reload-verdict.mjs'
+import { checkTailcatDrift } from './lib/native-drift.mjs'
 import { shellFiles } from '../lib/shell/loaded-files.js'
 
 const PLUGIN_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
@@ -45,6 +51,7 @@ const onlyFiles = () => args.reduce((out, item, index) => {
   return out
 }, [])
 const DRY_RUN = hasFlag('dry-run')
+const ALLOW_STALE_NATIVE = hasFlag('allow-stale-native')
 const PARTIAL = onlyFiles().length > 0
 
 const say = message => process.stdout.write(`${message}\n`)
@@ -216,7 +223,31 @@ const SHELL_FILES = new Set(shellFiles(PLUGIN_ROOT))
 
 const isShellFile = rel => SHELL_FILES.has(rel)
 
-/** 找出宿主控制面监听的端口：挑答得出 `/api/relay/status` 的那个。 */
+/**
+ * 从答得出 status 的端口里挑完整控制面。
+ *
+ * `localPort` 是插件自己记下的控制面端口，先拿它校正顺序（局域网半壳会把它指向真正的
+ * 控制面）；但它只是线索，真正算数的是 `update/status` —— 半壳没有这条路由，会被挡在这里。
+ * 纯函数：守卫直接喂数据就能验选择，不必起真实宿主。
+ */
+async function pickControlPort(answers, isFullControlPlane) {
+  const answering = new Set(answers.map(answer => answer.port))
+  const ordered = []
+  const seen = new Set()
+  const add = port => {
+    if (!Number.isInteger(port) || port <= 0 || port >= 65536 || !answering.has(port) || seen.has(port)) return
+    seen.add(port)
+    ordered.push(port)
+  }
+  for (const answer of answers) add(answer.localPort)
+  for (const answer of answers) add(answer.port)
+  for (const port of ordered) {
+    if (await isFullControlPlane(port)) return port
+  }
+  return null
+}
+
+/** 找出宿主控制面监听的端口：先扫答 status 的，再用 update/status 认出完整控制面。 */
 async function findHostPort() {
   const explicit = Number(flagValue('port'))
   if (Number.isInteger(explicit) && explicit > 0) return explicit
@@ -236,18 +267,29 @@ async function findHostPort() {
   }
   for (const port of [3080, 52772]) candidates.add(port)
 
+  const answers = []
   for (const port of candidates) {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/api/relay/status`, { signal: AbortSignal.timeout(1200) })
       if (!res.ok) continue
       const body = await res.json()
       // 只认本插件自己答的那一份：别的本地服务也可能在 200 回一段 JSON。
-      if (body && body.localPort) return port
+      if (!body || !body.localPort) continue
+      answers.push({ port, localPort: Number(body.localPort) })
     } catch {
       // 连不上就换下一个
     }
   }
-  return null
+  return pickControlPort(answers, async port => {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/relay/update/status`, { signal: AbortSignal.timeout(1200) })
+      if (!res.ok) return false
+      const body = await res.json()
+      return body?.ok === true && Boolean(body?.data)
+    } catch {
+      return false
+    }
+  })
 }
 
 /** 读宿主的状态视图（拿不到就 null）：用它判断「盘上外壳与跑着的一不一致」。 */
@@ -532,6 +574,16 @@ async function main() {
     installVersion: installSpecVersion(),
   })) say(line)
 
+  // 助手源码改过却没重编，是最容易「重载成功但功能没变」的一类。默认路、--only 都查：
+  // --only 虽然只推几个文件，助手仍会被那条链路调用，旧二进制照样骗人。
+  const drift = checkTailcatDrift({
+    workspace: path.dirname(PLUGIN_ROOT),
+    platform: `${process.platform}-${process.arch}`,
+    allowStale: ALLOW_STALE_NATIVE,
+  })
+  for (const line of drift.lines) warn(line)
+  if (drift.fatal) fail('助手源码与本机产物不一致，这次不重载。')
+
   // 前端改了而产物没重建，是「热重载成功、界面没变」最常见的来源。默认路自己管这一步，
   // 不再靠调用方记得。`--only` 不动面板，所以也不重建。
   if (!PARTIAL && panelIsStale()) {
@@ -549,7 +601,7 @@ async function main() {
   }
 
   const port = await findHostPort()
-  if (!port) fail('找不到宿主的控制面端口（没有哪个本机端口答得出 /api/relay/status）。用 --port <端口> 指定。')
+  if (!port) fail('找不到完整的宿主控制面端口（本机端口要么答不出 /api/relay/status，要么没有 /api/relay/update/status）。用 --port <端口> 指定。')
   say(`\n宿主控制面：http://127.0.0.1:${port}`)
 
   let res
@@ -570,11 +622,13 @@ async function main() {
     // 这是唯一需要重启一次的情形，必须和「装载失败」分开说。
     if (res.status === 401 || res.status === 404) {
       const status = await hostStatus(port)
-      warn('✖ 这个宿主进程里还没有「就地重载」这条接口（新的一份已经装进去了，进程里跑的还是旧外壳）。')
+      warn('✖ 这个宿主进程里还没有「就地重载」这条接口（新的一份已经装进盘上了，进程里跑的仍是启动时的旧外壳）。')
       if (status?.shellChanged === true) {
         warn('  状态里也报了 shellChanged：盘上这份外壳和跑着的不一样。')
       }
-      warn('\n  这次必须重启一次 DSH —— 之后这条路就一直在，改完代码只需要再跑这个脚本，不用重启。')
+      warn('\n  这不是因为这次改了外壳 —— 是「就地重载」这个能力在当前进程启动时还不存在，')
+      warn('  属于一次性启用门槛：重启一次 DSH 后，新外壳就带上这条接口，')
+      warn('  以后改非外壳代码只跑这个脚本就生效，不用再重启。请重启一次 DSH，然后重新跑这个脚本确认。')
       process.exit(2)
     }
     // 409 = 没有外壳（实现被直接挂载），500 = 装载失败已回滚。两种都说清楚，别让人以为装完就好了。
@@ -607,10 +661,28 @@ async function main() {
     warn('\n⚠ `--only` 只把这几个文件推过去了，**没有落进 profile 的安装声明**。')
     warn('  重启 DSH 会退回声明里那一份。要让重启也保留，跑一次不带 --only 的。')
   }
-  if (run.shellTouched.length) {
-    warn('\n⚠ 这次还改了外壳（lib/index.js、lib/shell/*，或启动时被外壳加载的其它模块，如 lib/relay/control.js、lib/sidecar-lifecycle.cjs 等）。')
-    warn('  外壳在进程启动时就被 Node 缓存了，换不掉 —— 上面那些实现改动已经生效，')
-    warn('  但外壳那部分要重启一次 DSH 才会用上。改外壳属于少数情况，日常改代码不会碰到。')
+  // agent 目录自带 type:commonjs 的 package.json，这些 .js 是 CJS，换代清 require.cache 能换掉，
+  // 所以正常不再警告。只有那份 package.json 丢失（有人把它改成 ESM）时，同路径重载才会吃旧映射，
+  // 那时才提示重启。重载脚本的 ✔ 只证明「盘上=仓库、版本一致」，证明不了 ESM 口生效。
+  let agentIsEsm = false;
+  try {
+    const agentPkg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'lib', 'agent', 'package.json'), 'utf8'));
+    agentIsEsm = agentPkg.type !== 'commonjs';
+  } catch { agentIsEsm = true; } // 没有就近声明 → 包根的 type:module 生效 → 是 ESM
+  const agentEsmTouched = agentIsEsm
+    ? run.changed.filter(rel => rel.startsWith('lib/agent/') && rel.endsWith('.js'))
+    : [];
+  if (run.shellTouched.length || agentEsmTouched.length) {
+    if (run.shellTouched.length) {
+      warn('\n⚠ 这次还改了外壳（lib/index.js、lib/shell/*，或启动时被外壳加载的其它模块，如 lib/relay/control.js、lib/sidecar-lifecycle.cjs 等）。')
+      warn('  外壳在进程启动时就被 Node 缓存了，换不掉 —— 上面那些实现改动已经生效，')
+      warn('  但外壳那部分要重启一次 DSH 才会用上。改外壳属于少数情况，日常改代码不会碰到。')
+    }
+    if (agentEsmTouched.length) {
+      warn('\n⚠ 这次改了同机 agent 的 ESM 模块（' + agentEsmTouched.join('、') + '）。')
+      warn('  这些口被 createRequire 以 ESM 加载，进程内换不掉：一次就地重载后它们仍跑旧代，')
+      warn('  上面的 ✔ 只说明盘上文件和版本对了，不代表这些口生效。请重启一次 DSH，让它们真正换上。')
+    }
   } else {
     say('\n不用重启 DSH，手机那边刷新一下就能看到。')
   }

@@ -1,4 +1,5 @@
 'use strict';
+// 2026-12-19：钉住 connection-info 也报「配置的中转组 + 远程开关」，与心跳同一处取值。
 // 2026-12-10：/__lan_pair 是 web 口配对别名，纳入 PUBLIC_ROUTES 钉住它的匿名豁免。
 // 公开 health 仅含服务、API 代号与目标实例身份，不公开精确插件版本。
 // 电脑绑定是独立加密身份入口，移动路由表同步声明但不授予手机网页权限。
@@ -73,14 +74,13 @@ const LEGACY_ROUTES = new Map([
 /**
  * App 侧仍声明、插件侧**按用户要求撤掉**的移动端路由：key → 为什么。
  *
- * 2026-11-27 用户明确不要「会用你的密钥」这项能力，插件因此不再代理宿主凭据的
- * 查看 / 写入 / 清除。App 侧本次不动，那三个常量还在 apiPaths.ts 里，但插件侧有意不注册；
- * 对账时按 key 排除，避免把有意撤掉的能力误报成「忘了实现」。
+ * 2026-12-18：宿主凭据三条（credentials / credentialsSet / credentialsUnset）已经重新注册
+ *（渠道表单的 Key 要落进凭据槽），不再豁免——留着豁免等于把这三条真路由的 404 藏起来。
  *
  * `relayControlSync` 随总控一起下线：插件不再向地址目录上报，这条路径不再注册。
  * APP 侧会在后续改动里撤掉这个常量，在那之前按 key 排除。
  */
-const WITHDRAWN_KEYS = new Set(['credentials', 'credentialsSet', 'credentialsUnset', 'relayControlSync']);
+const WITHDRAWN_KEYS = new Set(['relayControlSync']);
 
 /**
  * 插件侧**故意不鉴权**的移动端路由：子路径 → 为什么可以公开。
@@ -260,6 +260,36 @@ test('connection-info 带回独立的 cloudflareUrl 字段（不塞 directUrl）
   const end = table.indexOf("route('/api/mobile/v1/p2p/rendezvous'", at);
   const body = table.slice(at, end > at ? end : at + 3000);
   assert.match(body, /cloudflareUrl\s*:/, 'connection-info 的回包里必须有 cloudflareUrl 这一格');
+});
+
+test('connection-info 与心跳同源报「配置的中转组」与远程开关（清空后不被运行线路写回）', () => {
+  // 手机侧 `applyReportedRelayAddress` 只在「新宿主报了 `relayConfigUrls`」时按配置组走，
+  // 否则退回「运行线路同时当配置」。只走公网那一档只问 `/connection-info`：这一条不带配置组，
+  // 用户清空配置后旧隧道还没断干净的那几秒，运行线路就把老地址又写回去了。
+  // 两格必须在同一处取值（`relayConfigOf`），两处各拼一遍迟早分叉。
+  const table = readRouteTable();
+  const helperAt = table.indexOf('const relayConfigOf = () => ({');
+  assert.ok(helperAt > 0, '缺少 relayConfigOf：配置组与远程开关必须有一份共用取值');
+  const helper = table.slice(helperAt, table.indexOf('})', helperAt) + 2);
+  assert.match(helper, /relayConfigUrls:\s*relayCore\.relayAddressesOf\(state\)\.relayUrls/,
+    '配置组要取 core 的收敛结果（配置原值），不许读运行线路');
+  assert.match(helper, /remoteEnabled:\s*Boolean\(state\.enabled\)/,
+    '远程开关要取内存里那一份 `enabled`，与心跳同一个口径');
+
+  const statusBlock = table.slice(table.indexOf("path: '/api/mobile/v1/status'"));
+  const statusBody = statusBlock.slice(0, statusBlock.indexOf('}) })'));
+  assert.match(statusBody, /\.\.\.relayConfigOf\(\)/, '/status 要带这一份');
+  assert.match(statusBody, /^\s*relayUrl,\s*$/m, '/status 仍要单列运行线路（两格不能合并）');
+  assert.match(statusBody, /^\s*relayUrls,\s*$/m, '/status 的运行线路也要单列成组');
+
+  const at = table.indexOf("route('/api/mobile/v1/connection-info'");
+  assert.ok(at > 0, 'connection-info 路由不见了');
+  const end = table.indexOf("route('/api/mobile/v1/p2p/rendezvous'", at);
+  const body = table.slice(at, end > at ? end : at + 3000);
+  assert.match(body, /\.\.\.relayConfigOf\(\)/, 'connection-info 也要带这一份（只走公网那一档只问这条）');
+  // 运行线路照旧两格：手机要先有 `relayUrl` / `relayUrls` 才会处理这份回包（含清空）。
+  assert.match(body, /relayUrl,\s*relayUrls,\s*(?:\/\/[^\n]*\n\s*)*\.\.\.relayConfigOf\(\)/,
+    'connection-info 必须把「当前线路」与「配置组」分开并列报出');
 });
 
 test('心跳里必须带「这一代少了什么」那一格（否则容量退化又是静默的）', () => {
