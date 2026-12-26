@@ -71,6 +71,16 @@ test('工作台项目树映射为 AI-HUB 工作区和三家 CLI 摘要', () => {
   assert.deepEqual(snapshot.workspaces.pinnedSessionIds, ['s1']);
 });
 
+test('会话列表只为忙碌的对话转圈，常驻的空闲终端不算忙碌', () => {
+  const data = projectsFixture();
+  const session = data.projects[0].sessions[0];
+  session.running = true;
+  session.busy = false;
+  assert.equal(projectSnapshot(data).summaries[0].running, false);
+  session.busy = true;
+  assert.equal(projectSnapshot(data).summaries[0].running, true);
+});
+
 test('工作台时间线经官方 history-derive 生成用户、工具和助手消息', () => {
   const history = historyFromOpen(openFixture());
   const messages = deriveMessages(history.events, 's1');
