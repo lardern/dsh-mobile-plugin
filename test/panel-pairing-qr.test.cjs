@@ -1,6 +1,8 @@
 // 2026-11-24 用户要求：自动更新已够用，手动「立即更新 / 强制更新」也撤掉。
 // 2026-11-24 用户要求：更新按钮挪到顶栏后底部空横条已撤，下面两条断言跟着改。
 // 2026-12-15：引导页自适应，窄屏二维码按可用宽度保持方形，尺寸断言跟着改。
+// 2026-12-24：放大二维码弹窗正文补纵向滚动，钉住二维码尺寸与样式参数不变。
+// 2026-12-24：服务商状态变化时同步刷新配对快照，钉住可用档判定与既有尺寸/样式/轮换行为。
 'use strict';
 
 /**
@@ -166,6 +168,59 @@ test('两处都能点开「看大图」弹窗，放大版仍是同一份 SVG 且
   // 票据早作废，摆出来让人扫只会被判「电脑拒绝新设备」，所以按 `qrReady`（当前票 + 有 svg）判断。
   assert.match(page, /\{qrReady \? \([\s\S]{0,200}panel\.pairing\.qrZoom/);
   assert.match(page, /onClick=\{\(\) => setQrZoomOpen\(true\)\}[\s\S]{0,400}dangerouslySetInnerHTML=\{\{ __html: qrSvg \}\}/);
+});
+
+test('放大二维码弹窗正文可滚，二维码尺寸与样式参数不变', () => {
+  const card = read('components/PairingCard.tsx');
+  // 反馈 7021:21066：手机竖屏约 390px 宽在 App 内打开「移动端」控制台，点「显示」弹出
+  // 放大弹窗时内容高过弹窗的 max-h-[90vh]；DialogContent 自带 overflow-hidden，
+  // DialogBody 没有滚动，底部「刷新二维码 / 关闭」压在二维码上、码被截断。
+  // 最小修法只给正文加滚动，不改高度、间距、颜色、圆角、动效，也不缩二维码。
+  assert.match(card, /max-h-\[90vh\]/, '弹窗最大高度不变');
+  assert.match(card, /<DialogBody className="overflow-y-auto">/, '放大弹窗正文可纵向滚动，超高时按钮不压住二维码');
+  assert.match(
+    card,
+    /aspect-square h-\[min\(64vh,560px\)\] w-auto max-w-full \[&_svg\]:h-full \[&_svg\]:w-full/,
+    '二维码尺寸与样式参数未变',
+  );
+  const html = fs.readFileSync(path.join(__dirname, '..', 'lib', 'panel', 'index.html'), 'utf8');
+  const zoomAt = html.indexOf('Q(`panel.pairing.qr`)');
+  const qrAt = html.indexOf('aspect-square h-[min(64vh,560px)]');
+  assert.ok(zoomAt >= 0 && qrAt > zoomAt, '面板产物里找不到放大弹窗与二维码');
+  assert.match(html.slice(zoomAt, qrAt), /className:`overflow-y-auto`/, '面板产物未同步：放大弹窗正文没有滚动类');
+  assert.match(
+    html,
+    /aspect-square h-\[min\(64vh,560px\)\] w-auto max-w-full \[&_svg\]:h-full \[&_svg\]:w-full/,
+    '面板产物里的二维码尺寸参数与源码不一致',
+  );
+});
+
+test('服务商线路状态变化时同时刷新配对快照，可用档与实时控制面一致', () => {
+  const app = read('Console.tsx');
+  const card = read('components/PairingCard.tsx');
+  // 7091:21324：ZeroNews 连上后 relay.json 已写入地址、控制面当场能给出带服务商线路的码，
+  // 但配对快照只在首屏 / pairingCode 变化 / 续码时重取，停在连之前的 routes，
+  // 于是 provider 档被灰掉并提示「这台电脑没有这类地址」。
+  assert.match(
+    app,
+    /onProviderChanged=\{\(\) => \{ void loadStatus\(\); void loadPairing\(\) \}\}/,
+    '服务商状态变化时同时重取 status 与配对快照',
+  );
+  assert.match(card, /provider: routes\.some\(\(row\) => row\.name !== 'Cloudflare'\)/, '可用档仍取配对快照的 routes');
+  assert.match(
+    card,
+    /PAIRING_QR_KEYS\.some\(\(key\) => !available\[key\]\)[\s\S]{0,120}panel\.pairing\.qrIncludeEmpty/,
+    '有空档时保留既有灰档提示',
+  );
+  assert.match(app, /onRefreshQr=\{refreshQr\}/, '手动「刷新二维码」仍挂在弹窗');
+  assert.match(app, /apiPost<StatusView>\('\/api\/relay\/regenerate'\)/, '手动刷新仍轮换配对码');
+  assert.match(card, /max-h-\[90vh\]/, '弹窗最大高度不变');
+  assert.match(card, /<DialogBody className="overflow-y-auto">/, '弹窗正文滚动不变');
+  assert.match(
+    card,
+    /aspect-square h-\[min\(64vh,560px\)\] w-auto max-w-full \[&_svg\]:h-full \[&_svg\]:w-full/,
+    '二维码尺寸与样式参数不变',
+  );
 });
 
 test('引导页与主页都在隧道段临期前续一次码，且排的是下一拍而不是轮询', () => {

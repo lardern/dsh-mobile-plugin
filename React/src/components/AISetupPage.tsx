@@ -1,5 +1,13 @@
+// 本次改动：反馈 7267:21847 —— 权限检查通知点名 RAM/账号侧服务未开通并合并展示所有未开通服务；RAM 指引补「先到控制台开通服务」，OSS 文案如实说明检查会建临时空桶再删。
+// 本次改动：反馈 7265:21840 —— 通用状态回写不再带 region，只在用户明确选地域时单独提交，避免外部改过的新地域被页面旧值反复盖回。
+// 本次改动：反馈 6127 —— 本机 OAuth 回调端口被排除/占用时自动切 --no-browser 重试，并在当前页露出贴回回调地址入口。
+// 本次改动：按量档整体改为抢占式实例（SpotAsPriceGo），页面文案写清按秒计费与回收风险；余额门槛仍由服务端预检唯一判定。
+// 本次改动：反馈 5953 —— 带宽只在还没分配机器（无 allocationId）时由页面回写；第 8→9 步读回云端实际带宽，
+// 部署脚本降档开通后页面不再用申请前选的旧值盖回去。
+// 本次改动：反馈 5820 —— 付款超时时页面原样显示超时提示（指向账单页、别点重试），不再另劝「重试这一步」。
 // 2026-12-19：无浏览器宿主可在第 4 步贴回授权回调地址完成主账号授权。
 // 2026-12-19：权限自检失败先按网络类提示重试，不再把本机 CLI 抢网导致的超时报成 CDT 未开通。
+// 本次改动：反馈 7349 —— 付款页给「放弃购买」入口，停掉自动下单，云侧取消未付订单并清理本轮临时资源。
 // 2026-12-15：一键搭建网络引导页：逐步引导布局，状态读写本机接口，截图点击放大。
 // 2026-12-15：失败通知正文固定取 state.notice，重试时状态字样变化不再换错误正文、不再重投。
 // 2026-12-15：网络审计修订：序号只回退、截图与走过的步留本机、凭证必填与只读验证、地域失败拦截、正向通知清理、重来二次确认。
@@ -10,9 +18,11 @@
 // 2026-12-18：启动首句的续跑 POST 写清要带 Content-Type: application/json 和 body {}，不再只说「空 body」。
 // 2026-12-18：本机部署状态被清空后不再自动开跑，点「继续配置」才重新开始，删掉的文件不被写回。
 // 2026-12-19：写回前总开关关着时先提示，并在页面上给「打开远程访问并重试」；不替用户自动打开。
+// 2026-12-21：CDT 未开通只提醒、不再锁「下一步」，与手机端同口径；其余权限项仍必过。
 import { useEffect, useRef, useState } from 'react'
 
 import { apiGet, apiPost, errorText, panelApiUrl, replyErrorText } from '../lib/api.ts'
+import { cdtPending, permissionChecksPass } from '../lib/setup-permissions.ts'
 import { SetupRelaySwitchPrompt } from './SetupRelaySwitchPrompt.tsx'
 
 import networkPlans from '../assets/network-plans.jpg'
@@ -38,6 +48,8 @@ type State = {
   serverIp: string
   frpPorts: number[]
   bandwidth: number
+  /** 云端 EIP 申请号：一旦有了它，实际带宽由部署脚本写回，页面不再拥有这一项。 */
+  allocationId?: string
   term: string
   sessionId: string
   done: boolean
@@ -73,7 +85,7 @@ const NEXT_LABELS = [
   '下一步',
   '下一步',
   '已完成授权，下一步',
-  '权限检查通过，下一步',
+  '权限检查已完成，下一步',
   '下一步',
   '下一步',
   '下一步',
@@ -81,6 +93,9 @@ const NEXT_LABELS = [
 ]
 
 type OAuthReply = { status: string; signInUrl: string; detail: string; logs?: string[] }
+
+/** 只认 CLI 报「没有可用 OAuth 回调端口」这一个 signature，别把其它授权错误也误切成无浏览器模式。 */
+const CALLBACK_PORT_ERROR_RE = /no available OAuth callback port/i
 
 const OAUTH_STATUS_LABEL: Record<string, string> = {
   idle: '还没开始授权',
@@ -136,15 +151,15 @@ const PERMISSION_GUIDES: Record<string, { text: string; shot?: string }> = {
     text: '进入弹性公网 IP 控制台；如果页面提示开通服务，先点「开通」或「立即开通」，开通本身免费，申请并绑定 IP 后才按量计费。没有开通提示就说明服务已开，回上一步用主账号重新授权再检查。',
   },
   cdt: {
-    text: '打开 CDT 控制台，看「升级状态」这一列：全是「已升级」或「默认已升级」就行；有「未升级」的，勾选对应子项后点「一键升级」。EIP、ECS 的流量才会走 CDT 免费额度。',
+    text: 'CDT 是账号级开通，要主账号本人进 CDT 控制台操作（子账号代办不了）。从「升级总览」→「未升级至CDT产品」→「升级为CDT」，弹窗里 5 项默认全选，点「确定」即可。EIP、ECS 的流量才会走 CDT 免费额度。',
     shot: shotCdt,
   },
   oss: {
-    text: '进入 OSS 控制台点「立即开通」，开通服务免费；这里只校验权限，不会建 Bucket，也不会存任何文件。开通完回来重新检查。',
+    text: 'OSS 也是账号级开通，要主账号本人进 OSS 控制台点「立即开通」，在 ¥0.00 的订单确认页点「立即购买」完成 0 元开通；刚开通时权限状态可能短暂还是未开通，回这页点「我已开通，重新检查」就行。检查时会临时建一个空桶再删掉，不存文件、不产生费用。',
     shot: shotOss,
   },
   ram: {
-    text: '主账号默认有 RAM 权限；如果用的是子账号或企业成员账号，回上一步换主账号重新授权。',
+    text: '账号没开通 RAM 服务时，先到 RAM 控制台开通服务，回来重新检查；主账号默认有 RAM 权限，如果用的是子账号或企业成员账号，回上一步换主账号重新授权。',
   },
   bss: {
     text: '费用与成本默认对主账号开放；如果开了企业财务托管或没有账单权限，回上一步换主账号重新授权。',
@@ -184,6 +199,18 @@ function deployAction(text: string, stepLabel = '') {
     return /创建云服务器|准备系统镜像/i.test(stepLabel) ? CONSOLE_ACTIONS.ecs : { href: 'https://ram.console.aliyun.com/', label: '去 RAM 控制台' }
   }
   return null
+}
+
+/** 付款页与失败态共用的动作：去账单页付款、我已付款重新检查。 */
+function PaymentActions({ checking, onCheck }: { checking: boolean; onCheck: () => void }) {
+  return (
+    <div className="mt-3 flex flex-wrap gap-3">
+      <a className="inline-flex items-center justify-center rounded-lg bg-primary px-5 py-2.5 font-medium text-primary-foreground" href={BILL_LINK} target="_blank" rel="noreferrer">去账单页付款</a>
+      <button type="button" className="rounded-lg border border-border px-5 py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-50" onClick={onCheck} disabled={checking}>
+        {checking ? '正在检查…' : '我已付款，重新检查'}
+      </button>
+    </div>
+  )
 }
 
 const LAUNCH_PROMPT = [
@@ -261,6 +288,8 @@ export function AISetupPage() {
   const [callbackUrl, setCallbackUrl] = useState('')
   const [callbackBusy, setCallbackBusy] = useState(false)
   const [callbackError, setCallbackError] = useState('')
+  const [noBrowserFallback, setNoBrowserFallback] = useState(false)
+  const callbackPortRetried = useRef(false)
   const oauthStarted = useRef(false)
   const [credStatus, setCredStatus] = useState('')
   const [credTone, setCredTone] = useState<'info' | 'success' | 'error'>('info')
@@ -288,7 +317,7 @@ export function AISetupPage() {
   const [balanceCode, setBalanceCode] = useState('')
   const [balanceChecked, setBalanceChecked] = useState(false)
   const [lanPort, setLanPort] = useState<number | null>(null)
-  const [deployState, setDeployState] = useState<{ status: string; steps: { id: string; label: string; status: string }[]; error: string; notice: string; generation?: number } | null>(null)
+  const [deployState, setDeployState] = useState<{ status: string; steps: { id: string; label: string; status: string }[]; error: string; notice: string; generation?: number; abandoned?: boolean } | null>(null)
   const [deploying, setDeploying] = useState(false)
   const [notifyStatus, setNotifyStatus] = useState('')
   const [aiLost, setAiLost] = useState(false)
@@ -302,6 +331,8 @@ export function AISetupPage() {
   const [relaySwitchError, setRelaySwitchError] = useState('')
   const [orderRunning, setOrderRunning] = useState(false)
   const [paymentChecking, setPaymentChecking] = useState(false)
+  const [abandoned, setAbandoned] = useState(false)
+  const [abandonRunning, setAbandonRunning] = useState(false)
   const [restartDialog, setRestartDialog] = useState(false)
   const lastDeployNotice = useRef('')
   const autoContinue = useRef(false)
@@ -329,6 +360,7 @@ export function AISetupPage() {
   const deployingRef = useRef(false)
   const orderStarted = useRef(false)
   const orderRequested = useRef(false)
+  const abandonedRef = useRef(false)
   const stepRef = useRef(state.step)
   stepRef.current = state.step
 
@@ -422,12 +454,12 @@ export function AISetupPage() {
     ? 'connecting'
     : (aiHasSession && !aiLost ? 'online' : 'offline')
 
-  // 第 7 步做完自动进第 8 步：包年包月等付款确认，按量等余额检查通过。
+  // 第 7 步做完自动进第 8 步：包年包月等付款确认，按量等余额查询结束即可（余额够不够由服务端预检判定）。
   useEffect(() => {
     if (state.step !== 7) return
     const ready = state.billing === 'five-years'
       ? (Boolean(state.orderId) && Boolean(deployState) && !['awaiting-payment', 'error'].includes(deployState?.status || ''))
-      : (balanceChecked && (balance !== null ? balance >= 100 : balanceCode === 'network'))
+      : (balanceChecked && (balance !== null || balanceCode === 'network'))
     if (!ready || autoAdvance.current === 'order') return
     autoAdvance.current = 'order'
     patch({ step: 8 })
@@ -445,7 +477,14 @@ export function AISetupPage() {
       .then((reply) => {
         if (stepRef.current !== 8) return
         const saved = reply.ok && reply.state ? reply.state : {}
-        patch({ step: 9, done: true, serverIp: saved.serverIp || state.serverIp, frpPorts: saved.frpPorts || state.frpPorts })
+        patch({
+          step: 9, done: true,
+          serverIp: saved.serverIp || state.serverIp,
+          frpPorts: saved.frpPorts || state.frpPorts,
+          // 带宽可能被部署脚本降档开出来，以云端实际值为准，页面手里的申请前旧值不再用。
+          bandwidth: saved.bandwidth || state.bandwidth,
+          allocationId: saved.allocationId || state.allocationId,
+        })
       })
       .catch(() => { if (stepRef.current === 8) patch({ step: 9, done: true }) })
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -459,7 +498,12 @@ export function AISetupPage() {
     void apiGet<StateReply>('/api/relay/agent/setup-state')
       .then((reply) => {
         if (!alive || !reply.ok || !reply.state?.serverIp) return
-        patch({ serverIp: reply.state.serverIp, frpPorts: reply.state.frpPorts || state.frpPorts })
+        patch({
+          serverIp: reply.state.serverIp,
+          frpPorts: reply.state.frpPorts || state.frpPorts,
+          bandwidth: reply.state.bandwidth || state.bandwidth,
+          allocationId: reply.state.allocationId || state.allocationId,
+        })
       })
       .catch(() => {})
     return () => { alive = false }
@@ -479,21 +523,24 @@ export function AISetupPage() {
     // 恢复完成前不要写，否则首次渲染的初始值会先把已存的进度覆盖掉。
     if (!restored.current) return
     if (devSkipWrite.current) return
+    // 本机状态被清理过（用户取消后删了文件）：停止页面回写，别把它又写回来。
+    if (deployCleanedRef.current) return
     try { localStorage.setItem(KEY, JSON.stringify(state)) } catch { /* 隐私模式 */ }
-    // 只回写页面自己拥有的字段：订单号 / 实例 / 镜像 / IP / 端口由部署脚本写，
-    // 整份回写会把后端刚落下的值用页面里的旧空值盖掉。第八步展示的云侧值本就来自后端，才一起带回。
+    // 只回写页面自己拥有的字段：订单号 / 实例 / 镜像 / IP / 端口由部署脚本写，地域只在用户明确选定时单独提交；
+    // 整份回写会把后端刚落下的值用页面里的旧值盖掉，挂载后 GET 没回读的旧地域也不能反复盖回去。
     const payload: Record<string, unknown> = {
       step: state.step,
       scope: state.scope,
       billing: state.billing,
-      region: state.region,
       workspace: state.workspace,
       model: state.model,
-      bandwidth: state.bandwidth,
       term: state.term,
       sessionId: state.sessionId,
       done: state.done,
     }
+    // 带宽只在还没分配机器时归页面：EIP 一旦申请下来，实际开出的带宽由部署脚本写回
+    // （账号开不出所选值时脚本会降档），页面手里的可能还是申请前选的旧值，回写会把它盖掉。
+    if (!state.allocationId) payload.bandwidth = state.bandwidth
     void apiPost<StateReply>('/api/relay/agent/setup-state', payload as Partial<State>).catch(() => {})
   }, [state])
 
@@ -527,6 +574,10 @@ export function AISetupPage() {
   }, [zoom])
 
   const patch = (next: Partial<State>) => setState((current) => ({ ...current, ...next }))
+  // 地域只在明确选定时单独提交，通用回写不带它：外部改过的新地域不被页面旧值盖回。
+  const submitRegion = (value: string) => {
+    void apiPost<StateReply>('/api/relay/agent/setup-state', { region: value }).catch(() => {})
+  }
 
   const chargeType = state.billing === 'payg' ? 'PostPaid' : 'PrePaid'
   const currentRegions = catalog?.[state.scope]?.[chargeType]
@@ -538,27 +589,30 @@ export function AISetupPage() {
   const selectedPrices = selectedRegion?.prices
   const termPrice = selectedPrices?.terms?.[state.term]
   const hourlyPrice = selectedPrices?.hourly
-  const paygBalanceOk = balanceChecked && (balance !== null ? balance >= 100 : balanceCode === 'network')
   const noRegions = !regionsLoading && catalog !== null && (!currentRegions || currentRegions.length === 0)
   const awaitingPayment = deployState?.status === 'awaiting-payment'
   const doneCount = deployState?.steps?.filter((step) => step.status === 'done').length || 0
   const stepCount = deployState?.steps?.length || DEPLOY_STEPS.length
   const failedStepLabel = deployState?.steps?.find((step) => step.status === 'error')?.label || ''
+  const paymentTimedOut = deployState?.status === 'error' && /等待付款超时/.test(deployState?.error || '')
   const failedAction = deployAction(`${deployState?.error || ''} ${deployState?.notice || ''}`, failedStepLabel)
   const priceMissing = !!selectedRegion && (state.billing === 'payg' ? hourlyPrice == null : termPrice == null)
   const planBlocked = !selectedRegion || regionsLoading || priceMissing
   const credToneClass = credTone === 'success' ? 'text-success' : credTone === 'error' ? 'text-error' : 'text-foreground-muted'
-  const permissionsOk = permChecks.length > 0 && permChecks.every((check) => check.ok)
+  // CDT 未开通 / 未升级只影响流量计费，不再作为进下一步的门槛；其余项仍要全绿。
+  const permissionsOk = permissionChecksPass(permChecks)
+  const cdtStillPending = cdtPending(permChecks)
   const authLogs = [...prepareLogs, ...(oauth?.logs || [])].sort((a, b) => a.localeCompare(b))
   // 预取没完成或失败时先别让「开始授权」白点：失败会顺带通知 AI，提示音会变成噪音。
   const prepareBlocked = Boolean(prepareHint.text)
   // 包年包月只认已付款：订单号生成但还停在 awaiting-payment 时，不能拿「下一步」绕过付款。
+  // 抢占式不按余额数字硬拦：门槛由服务端预检判定；查询失败里只有 network 放行，其余先按提示处理。
   const paymentReady = state.billing === 'payg'
-    ? paygBalanceOk
+    ? (balanceChecked && (balance !== null || balanceCode === 'network'))
     : Boolean(state.orderId) && Boolean(deployState) && !['awaiting-payment', 'error'].includes(deployState?.status || '')
   const nextLabel = state.step === 7 && !paymentReady
     ? (state.billing === 'payg'
-      ? (balanceChecked ? '余额不足' : '检查余额…')
+      ? (balanceChecked ? '先处理提示' : '检查余额…')
       : (deployState?.status === 'awaiting-payment' ? '等待付款' : deployState?.status === 'error' ? '订单异常' : '准备订单…'))
     : NEXT_LABELS[state.step]
 
@@ -567,7 +621,9 @@ export function AISetupPage() {
     // 但 state.region 还是旧值；这里把真正选中的那项写回，避免弹窗与后端读到两个地域。
     if (!currentRegions?.length) return
     if (currentRegions.some((r) => r.id === state.region)) return
-    patch({ region: currentRegions[0].id })
+    const aligned = currentRegions[0].id
+    patch({ region: aligned })
+    submitRegion(aligned)
   // patch 每次渲染都是新函数，这里只按目录与选中地域对齐。
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentRegions, state.region])
@@ -661,6 +717,11 @@ export function AISetupPage() {
           setDeployLogs(Array.isArray(reply.logs) ? reply.logs : [])
           setDeployPollError('')
           status = reply.state.status
+          if (reply.state.abandoned) {
+            abandonedRef.current = true
+            orderStarted.current = true
+            setAbandoned(true)
+          }
           // 用户删掉本机 setup / deploy 状态文件后，轮询会读回一份干净空态。见过非空态之后
           // 再读到它，就认定本机是被清理过的：别再自动开跑，也别把空态当「还没开始」。
           const steps = reply.state.steps || []
@@ -676,12 +737,14 @@ export function AISetupPage() {
           // 自愈：付款页包年包月，部署停在 idle 但 instance 还没建（如自动下单只跑了一半），
           // 没有报错时就再推一次下单，别让流程卡在「日志停住、订单没生成」。10 秒防抖，
           // 且不在下单进行中（orderRequested）时才推。
+          // 需求变更（7349）：用户主动放弃购买后，自动下单与自愈一律停手，点「重新下单」才恢复。
           if (state.step === 7 && state.billing === 'five-years' && status === 'idle'
             && !reply.state.error && !reply.state.notice
             && !reply.state.steps?.find((s: { id: string; status: string }) => s.id === 'instance' && s.status === 'done')
-            && !orderRequested.current && Date.now() - lastAutoOrderKick.current > 10_000) {
+            && !orderRequested.current && !abandonedRef.current && !reply.state.abandoned
+            && Date.now() - lastAutoOrderKick.current > 10_000) {
             lastAutoOrderKick.current = Date.now()
-            void startOrder()
+            void startOrder(true)
           }
         } else {
           setDeployPollError('连不上本机，请确认 DSH 开着后重试')
@@ -729,11 +792,17 @@ export function AISetupPage() {
     let alive = true
     const load = async () => {
       try {
-        const reply = await apiGet<{ ok: boolean; state?: { cli?: { status?: string; detail?: string }; logs?: string[] } }>('/api/relay/agent/setup-prepare', { timeoutMs: 5000 })
+        const reply = await apiGet<{ ok: boolean; state?: { cli?: { status?: string; detail?: string; downloadedBytes?: number; totalBytes?: number }; image?: { status?: string; downloadedBytes?: number; totalBytes?: number }; logs?: string[] } }>('/api/relay/agent/setup-prepare', { timeoutMs: 5000 })
         if (alive && Array.isArray(reply.state?.logs)) setPrepareLogs(reply.state.logs)
         if (!alive || !reply.state?.cli) return
         const cli = reply.state.cli
-        if (cli.status === 'downloading') setPrepareHint({ text: '本机 CLI 正在后台准备，稍等几秒再开始授权。', failed: false })
+        const image = reply.state.image
+        const imageText = image?.status === 'downloading' && image.totalBytes
+          ? `系统镜像已下载 ${Math.min(99, Math.round(((image.downloadedBytes || 0) / image.totalBytes) * 100))}%`
+          : ''
+        if (cli.status === 'downloading') {
+          setPrepareHint({ text: `本机 CLI 正在后台准备，稍等几秒再开始授权。${imageText ? `（${imageText}）` : ''}`, failed: false })
+        }
         else if (cli.status === 'failed') setPrepareHint({ text: `本机 CLI 准备失败：${cli.detail || '未知原因'}`, failed: true })
         else if (cli.status === 'idle') {
           // 从没开始过：这一页主动启动，别等第二步那次（刷新恢复时不会重放）。
@@ -743,7 +812,7 @@ export function AISetupPage() {
           }
           setPrepareHint({ text: '正在后台准备本机 CLI，稍等几秒。', failed: false })
         }
-        else setPrepareHint({ text: '', failed: false })
+        else setPrepareHint({ text: imageText ? `后台在准备系统镜像（${imageText}），不挡你继续下一步。` : '', failed: false })
       } catch { /* 读不到预取状态就不提示 */ }
     }
     void load()
@@ -770,12 +839,13 @@ export function AISetupPage() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.step, state.billing, deployState?.status])
 
-  // 包年包月进这一页就自动生成未支付订单；按量付费不生成订单。
+  // 包年包月进这一页就自动生成未支付订单；抢占式不生成订单。
   useEffect(() => {
     if (state.step !== 7 || state.billing !== 'five-years') return
+    if (abandonedRef.current || deployState?.abandoned) return
     if (orderStarted.current) return
     orderStarted.current = true
-    void startOrder()
+    void startOrder(true)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.step, state.billing])
 
@@ -804,8 +874,9 @@ export function AISetupPage() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.step, deployState?.status, deployState?.steps?.filter((s) => s.status === 'done').length, deployState?.error, deployState?.notice])
 
-  // 进第 8 步就自动开跑：按量付费没有任何已完成步骤，也必须自动开始，不能等用户点。
+  // 进第 8 步就自动开跑：抢占式没有任何已完成步骤，也必须自动开始，不能等用户点。
   useEffect(() => {
+    if (abandonedRef.current || deployState?.abandoned) return
     if (deployCleanedRef.current) return
     if (state.step !== 8 || !deployState || deployState.status !== 'idle') return
     if (!deployState.steps?.some((s) => s.status === 'pending')) return
@@ -819,8 +890,9 @@ export function AISetupPage() {
       .finally(() => { autoContinue.current = false; deployingRef.current = false })
   }, [state.step, deployState?.status, deployState?.steps?.map((s) => s.status).join(',')])
 
-  /** 第 7 步「生成订单」：后端只跑到下单就停，包年包月会停在等待付款。 */
-  const startOrder = async () => {
+  /** 第 7 步「生成订单」：后端只跑到下单就停，包年包月会停在等待付款。auto=true 是进页/自愈触发。 */
+  const startOrder = async (auto = false) => {
+    if (abandonedRef.current) return
     if (orderRequested.current) return
     orderRequested.current = true
     setOrderRunning(true)
@@ -845,7 +917,7 @@ export function AISetupPage() {
         if (reset.ok && reset.state) setDeployState(reset.state)
       }
       const reply = await apiPost<{ ok: boolean; state?: typeof deployState }>(
-        '/api/relay/agent/setup-deploy', { action: 'order' }, { timeoutMs: 20 * 60_000 },
+        '/api/relay/agent/setup-deploy', { action: 'order', explicit: !auto }, { timeoutMs: 20 * 60_000 },
       )
       if (reply.ok && reply.state) setDeployState(reply.state)
     } catch {
@@ -857,8 +929,34 @@ export function AISetupPage() {
   }
 
   const retryOrder = () => {
+    abandonedRef.current = false
+    setAbandoned(false)
     orderStarted.current = true
     void startOrder()
+  }
+
+  /** 用户主动放弃购买：停掉自动下单，云侧取消未付订单并清理本轮临时资源。 */
+  const abandonPurchase = async () => {
+    if (!window.confirm('放弃购买？会取消未支付订单，并清理本轮导入镜像、临时 OSS 桶、密钥对与安全组；已付款的订单不会被取消。')) return
+    if (abandonRunning || orderRunning) return
+    abandonedRef.current = true
+    setAbandoned(true)
+    setAbandonRunning(true)
+    try {
+      const reply = await apiPost<{ ok: boolean; state?: typeof deployState; error?: { message?: string } }>(
+        '/api/relay/agent/setup-deploy', { action: 'abandon' }, { timeoutMs: 5 * 60_000 },
+      )
+      if (reply.ok && reply.state) {
+        setDeployState(reply.state)
+        setDeployLogs([])
+      } else {
+        setDeployPollError(reply.error?.message || '放弃购买没执行完，请看一眼日志再试。')
+      }
+    } catch {
+      setDeployPollError('连接本机失败，放弃购买没执行完，请确认 DSH 开着后再试。')
+    } finally {
+      setAbandonRunning(false)
+    }
   }
 
   /** 用户点了「我已付款」：让后端复核一次订单状态。 */
@@ -877,6 +975,8 @@ export function AISetupPage() {
 
   const deployNext = async () => {
     if (deployingRef.current) return
+    // 用户主动点「继续配置」才算重新开始：清掉「本机已被清理」的标记，允许重新写状态。
+    deployCleanedRef.current = false
     deployingRef.current = true
     setDeploying(true)
     try {
@@ -1053,11 +1153,13 @@ export function AISetupPage() {
       return
     }
     const step = state.step + 1
+    const chosenRegion = regionOverride || (step === 6 && !state.region ? 'cn-chengdu' : '')
     patch({
       step,
       done: step === STEPS.length - 1,
-      region: regionOverride || (step === 6 && !state.region ? 'cn-chengdu' : state.region),
+      ...(chosenRegion ? { region: chosenRegion } : {}),
     })
+    if (chosenRegion) submitRegion(chosenRegion)
   }
   const next = () => {
     if (state.step === 4) {
@@ -1107,6 +1209,9 @@ export function AISetupPage() {
     setPermChecks([])
     orderStarted.current = false
     orderRequested.current = false
+    abandonedRef.current = false
+    setAbandoned(false)
+    setAbandonRunning(false)
     autoAdvance.current = ''
     sessionCreatedHere.current = false
     reportedStep.current = -1
@@ -1130,7 +1235,7 @@ export function AISetupPage() {
     try { localStorage.setItem(MAX_KEY, '0') } catch { /* 隐私模式 */ }
     setIntroExpanded(false)
     setAccountMode('')
-    patch({ step: 0, done: false, instanceId: '', orderId: '', imageId: '', serverIp: '', sessionId: '' })
+    patch({ step: 0, done: false, instanceId: '', orderId: '', imageId: '', serverIp: '', sessionId: '', allocationId: '' })
     void apiPost<{ ok: boolean; state?: typeof deployState; error?: { message?: string } }>('/api/relay/agent/setup-deploy', { action: 'reset' })
       .then((reply) => {
         if (reply.ok && reply.state) { setDeployState(reply.state); return }
@@ -1146,20 +1251,37 @@ export function AISetupPage() {
     setCredTone(next.status === 'error' ? 'error' : next.status === 'done' ? 'success' : 'info')
   }
 
-  /** 点「开始授权」：本机拉起 CLI 的浏览器授权，返回状态后立即转轮询。 */
-  const startOAuth = async () => {
+  /** start 请求单独抽出：端口错误自动重试时复用，同一次忙碌窗口内顺序发起，不受 oauthBusy 状态阻挡。 */
+  const requestStart = async (noBrowser: boolean) => {
+    const reply = await apiPost<{ ok: boolean; state?: OAuthReply; error?: { message?: string } }>(
+      '/api/relay/agent/aliyun-oauth', { action: 'start', noBrowser }, { timeoutMs: 30_000 },
+    )
+    if (!reply.ok || !reply.state) throw new Error(reply.error?.message || '授权没能启动')
+    return reply.state
+  }
+
+  /** 点「开始授权」：本机拉起 CLI 的浏览器授权，返回状态后立即转轮询。
+   *  noBrowser：本机回环端口绑不上时改走无浏览器模式，回调由用户贴回。 */
+  const startOAuth = async (noBrowser = false) => {
     if (oauthBusy) return
+    callbackPortRetried.current = noBrowser
+    setNoBrowserFallback(noBrowser)
     oauthStarted.current = true
     setOauthBusy(true)
     setCredStatus('正在准备授权…')
     setCredTone('info')
     setPermChecks([])
     try {
-      const reply = await apiPost<{ ok: boolean; state?: OAuthReply; error?: { message?: string } }>(
-        '/api/relay/agent/aliyun-oauth', { action: 'start' }, { timeoutMs: 30_000 },
-      )
-      if (!reply.ok || !reply.state) throw new Error(reply.error?.message || '授权没能启动')
-      applyOAuthState(reply.state)
+      let next = await requestStart(noBrowser)
+      const portBlocked = !noBrowser && CALLBACK_PORT_ERROR_RE.test(next.detail || '')
+      if (portBlocked) {
+        // CLI 在启动阶段就因回环端口绑不上退出、状态直接到 error：当场切 --no-browser 重来，不等轮询。
+        callbackPortRetried.current = true
+        setNoBrowserFallback(true)
+        next = await requestStart(true)
+      }
+      applyOAuthState(next)
+      if (portBlocked) setCredStatus('本机回调端口被系统占用，已改用无浏览器授权：打开授权页后把回调地址贴回来。')
     } catch (error) {
       const message = `没能启动授权：${errorText(error)}`
       setCredStatus(message)
@@ -1226,7 +1348,14 @@ export function AISetupPage() {
         const reply = await apiGet<{ ok: boolean; state?: OAuthReply }>('/api/relay/agent/aliyun-oauth', { timeoutMs: 5000 })
         if (!alive || !reply.ok || !reply.state) return
         applyOAuthState(reply.state)
-        if (reply.state.status === 'error') void notifyFailure(`主账号授权失败：${reply.state.detail || '未知原因'}`, true)
+        if (reply.state.status === 'error') {
+          if (CALLBACK_PORT_ERROR_RE.test(reply.state.detail || '') && !callbackPortRetried.current) {
+            // 端口错误在轮询里才到：自动切无浏览器模式重来，并露出贴回回调入口。
+            void startOAuth(true)
+            return
+          }
+          void notifyFailure(`主账号授权失败：${reply.state.detail || '未知原因'}`, true)
+        }
       } catch { /* 轮询失败下一次再来，不打断用户授权 */ }
     }
     const timer = window.setInterval(() => { void poll() }, 3000)
@@ -1251,25 +1380,25 @@ export function AISetupPage() {
         return
       }
       setPermChecks(checks)
-      if (reply.ok) return
-      const missing = checks.filter((check) => !check.ok)
-      const denied = missing.filter((check) => check.code === 'denied')
-      const oss = missing.filter((check) => check.code === 'oss-disabled')
-      const cdt = missing.filter((check) => check.code === 'cdt-disabled')
-      const cliMissing = missing.filter((check) => check.code === 'cli-missing')
-      const network = missing.filter((check) => check.code === 'network')
+      // 只有 CDT 没过时不发失败通知：页面上那一行提醒和开通入口就够了。
+      const blocking = checks.filter((check) => !check.ok && check.code !== 'cdt-disabled')
+      if (reply.ok || blocking.length === 0) return
+      const denied = blocking.filter((check) => check.code === 'denied')
+      // OSS 的 UserDisable 与 RAM 等服务的 Inactive 都是账号侧服务未开通，连同 CDT 一起合并点名，别只报 OSS 或落网络兜底。
+      const disabled = checks.filter((check) =>
+        !check.ok && (check.code === 'oss-disabled' || check.code === 'account-inactive' || check.code === 'cdt-disabled'))
+      const cliMissing = blocking.filter((check) => check.code === 'cli-missing')
+      const network = blocking.filter((check) => check.code === 'network')
       // 网络类优先：本机七条 CLI 并发时很容易超时 / DNS 失败，先让人重试，别误报成 CDT 没开通。
       const reason = network.length
         ? '网络不通，先重试一次'
-        : cdt.length
-          ? 'CDT 还没开通或还没升级：去 CDT 控制台把所有子项升级，回来点「我已开通，重新检查」'
-          : oss.length
-            ? 'OSS 服务还没开通：用主账号到 OSS 控制台开通，回来点「我已开通，重新检查」'
-            : cliMissing.length
-              ? '本机 CLI 还没装好，正在后台准备，稍等再点下一步'
-              : denied.length
-                ? `当前授权账号缺权限：${denied.map((check) => check.label).join('、')}，换有权限的主账号重新授权`
-                : '网络不通，先重试一次'
+        : disabled.length
+          ? `${disabled.map((check) => check.label).join('、')}还没开通：先到对应控制台开通服务，回来点「我已开通，重新检查」`
+          : cliMissing.length
+            ? '本机 CLI 还没装好，正在后台准备，稍等再点下一步'
+            : denied.length
+              ? `当前授权账号缺权限：${denied.map((check) => check.label).join('、')}，换有权限的主账号重新授权`
+              : '网络不通，先重试一次'
       void notifyFailure(`权限检查页没通过（${reason}）。`, true)
     } catch {
       setPermChecks([{ id: 'network', label: '权限检查', ok: false, detail: '连不上本机检查口，稍后重试' }])
@@ -1352,7 +1481,7 @@ export function AISetupPage() {
                     关于费用<span className="font-semibold text-error">（钱都交给阿里云，我们一分不收）</span>
                   </p>
                   <div className="mt-3 overflow-hidden rounded-lg border border-border">
-                    <img src={billingPlans} alt="包年包月：1 个月 9 元、1 年 71.4 元、2 年 120.6 元、3 年 140.58 元、5 年 168 元；按量付费需预充值 100 元，余额可提现、不用可退款；不满意可在阿里云「费用与成本 - 资源退订」申请退款" className="block w-full" />
+                    <img src={billingPlans} alt="包年包月：1 个月 9 元、1 年 71.4 元、2 年 120.6 元、3 年 140.58 元、5 年 168 元；按量档采用抢占式实例，按秒计费、需预充值 100 元，可能被阿里云回收，余额可提现、不用可退款；不满意可在阿里云「费用与成本 - 资源退订」申请退款" className="block w-full" />
                   </div>
                 </div>
                 <div className="rounded-xl border border-border p-4 text-left">
@@ -1457,6 +1586,7 @@ export function AISetupPage() {
               <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)]">
                 <div className="space-y-4">
                   <p className="leading-7 text-foreground-muted">这一步用你自己的阿里云主账号在浏览器里登录授权，不用再建子账号、也不用抄密钥。授权后凭证交给本机命令行自动管理、会自动续期，后面加设备、重配都不用再授权。</p>
+                  <p className="text-xs leading-6 text-foreground-muted">阿里云登录页默认可能先给「RAM 子账号」方式，这套流程要用主账号：点输入框下面的主账号登录入口，再照常登录。</p>
                   <p className="text-xs leading-6 text-foreground-muted">如果授权时报「未被授权」，先用主账号到阿里云 RAM 控制台 → 集成管理 → 第三方应用 → 安装官方应用 → official-cli，再回来点重新授权。这一步每个阿里云账号只需做一次。</p>
                   {prepareHint.text ? (
                     <div className="rounded-lg border border-border p-3 text-sm">
@@ -1497,33 +1627,35 @@ export function AISetupPage() {
                           <button type="button" className="rounded-lg bg-primary px-4 py-2 text-xs text-primary-foreground" onClick={openAuthUrl}>重新打开授权页</button>
                         ) : null}
                         <button type="button" className="ml-2 rounded-lg border border-border px-3 py-2 text-xs" onClick={() => { void retryOAuth() }}>等太久、没反应？重新授权</button>
-                        <div className="mt-3 border-t border-border pt-3">
-                          <p>这台机器没有浏览器、或者你是从别的电脑上点开的授权页：同意完之后，把浏览器地址栏里那条以 http://127.0.0.1:12345/ 开头的链接复制下来，贴到这里。链接里要带着 code 和 state 才能用。</p>
-                          <div className="mt-2 flex flex-wrap items-center gap-2">
-                            <input
-                              type="url"
-                              inputMode="url"
-                              aria-label="粘贴授权回调地址"
-                              spellCheck={false}
-                              autoComplete="off"
-                              className="min-w-0 flex-1 rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground-strong"
-                              placeholder="http://127.0.0.1:12345/cli/callback?code=..."
-                              value={callbackUrl}
-                              onChange={(event) => { setCallbackUrl(event.target.value); setCallbackError('') }}
-                              onKeyDown={(event) => { if (event.key === 'Enter' && callbackUrl.trim() && !callbackBusy) { event.preventDefault(); void submitCallbackUrl() } }}
-                              disabled={callbackBusy}
-                            />
-                            <button
-                              type="button"
-                              className="rounded-lg border border-border px-3 py-2 text-xs disabled:cursor-not-allowed disabled:opacity-50"
-                              onClick={() => { void submitCallbackUrl() }}
-                              disabled={callbackBusy || !callbackUrl.trim()}
-                            >
-                              {callbackBusy ? '提交中…' : '用这条地址完成授权'}
-                            </button>
-                          </div>
-                          {callbackError ? <p className="mt-2 text-xs text-error">{callbackError}</p> : null}
+                      </div>
+                    ) : null}
+                    {(oauth?.status === 'awaiting-auth' || noBrowserFallback) ? (
+                      <div className="mt-3 border-t border-border pt-3 text-xs text-foreground-muted">
+                        <p>这台机器没有浏览器、或者你是从别的电脑上点开的授权页：同意完之后，把浏览器地址栏里那条以 http://127.0.0.1:12345/ 开头的链接复制下来，贴到这里。链接里要带着 code 和 state 才能用。</p>
+                        <div className="mt-2 flex flex-wrap items-center gap-2">
+                          <input
+                            type="url"
+                            inputMode="url"
+                            aria-label="粘贴授权回调地址"
+                            spellCheck={false}
+                            autoComplete="off"
+                            className="min-w-0 flex-1 rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground-strong"
+                            placeholder="http://127.0.0.1:12345/cli/callback?code=..."
+                            value={callbackUrl}
+                            onChange={(event) => { setCallbackUrl(event.target.value); setCallbackError('') }}
+                            onKeyDown={(event) => { if (event.key === 'Enter' && callbackUrl.trim() && !callbackBusy) { event.preventDefault(); void submitCallbackUrl() } }}
+                            disabled={callbackBusy}
+                          />
+                          <button
+                            type="button"
+                            className="rounded-lg border border-border px-3 py-2 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+                            onClick={() => { void submitCallbackUrl() }}
+                            disabled={callbackBusy || !callbackUrl.trim()}
+                          >
+                            {callbackBusy ? '提交中…' : '用这条地址完成授权'}
+                          </button>
                         </div>
+                        {callbackError ? <p className="mt-2 text-xs text-error">{callbackError}</p> : null}
                       </div>
                     ) : null}
                   </div>
@@ -1546,7 +1678,7 @@ export function AISetupPage() {
 
             {state.step === 5 && (
               <>
-                <p className="leading-7 text-foreground-muted">部署会用到下面这些云产品权限。页面会自动检查；没通过的按提示去开通或授权，回来点「我已开通，重新检查」，全部通过再进下一步。</p>
+                <p className="leading-7 text-foreground-muted">部署会用到下面这些云产品权限。页面会自动检查；除 CDT 外的项目没通过时按提示去开通或授权，回来点「我已开通，重新检查」。CDT 没开通或没升级不影响进下一步，可以之后再去开通。</p>
                 <div className="rounded-lg border border-border p-4">
                   {permChecks.length === 0 ? (
                     <p className="text-sm text-foreground-muted">{permChecking ? '正在检查权限…' : '还没拿到检查结果，点下面重新检查。'}</p>
@@ -1588,7 +1720,11 @@ export function AISetupPage() {
                   )}
                   <div className="flex flex-wrap items-center gap-2 pt-3">
                     {permissionsOk ? (
-                      <p className="text-sm text-success">全部通过，可以进下一步。</p>
+                      cdtStillPending ? (
+                        <p className="text-sm text-success">其余权限都通过了，可以进下一步；CDT 还没开通，之后补上即可。</p>
+                      ) : (
+                        <p className="text-sm text-success">全部通过，可以进下一步。</p>
+                      )
                     ) : (
                       <>
                         {permChecks.length > 0 ? (
@@ -1652,7 +1788,7 @@ export function AISetupPage() {
                           onClick={() => patch({ billing: 'payg' })}
                           className={`w-full rounded-lg border px-3 py-3 text-left text-sm transition-colors ${state.billing === 'payg' ? 'border-primary bg-primary text-primary-foreground' : 'border-border hover:border-primary'}`}
                         >
-                          <span className="block font-medium">按量付费</span>
+                          <span className="block font-medium">抢占式</span>
                         </button>
                       </div>
                     </div>
@@ -1683,7 +1819,7 @@ export function AISetupPage() {
                             <button
                               key={region.id}
                               type="button"
-                              onClick={() => patch({ region: region.id })}
+                              onClick={() => { patch({ region: region.id }); submitRegion(region.id) }}
                               className={`w-full rounded-lg border px-3 py-2.5 text-center text-sm transition-colors ${state.region === region.id ? 'border-primary bg-primary text-primary-foreground' : 'border-border hover:border-primary'}`}
                             >
                               <span className="block font-medium">{region.name}</span>
@@ -1727,7 +1863,7 @@ export function AISetupPage() {
                           </p>
                           <p className="mt-1 text-xs text-foreground-muted">
                             {state.billing === 'payg'
-                              ? '按实际用量计费，先充 100 元'
+                              ? '抢占式市场价按秒计费，先充 100 元'
                               : `${TERMS.find((t) => t.id === state.term)?.label || '1 个月'} · 一次性付清`}
                           </p>
                         </div>
@@ -1749,7 +1885,7 @@ export function AISetupPage() {
                 <p className="text-foreground-muted">
                   {state.billing === 'five-years'
                     ? '这一页会按刚才选的地区和套餐真实生成一笔未支付订单；付完款再进下一步开始配置。'
-                    : '按量付费不生成订单，开机器时直接从账户余额扣钱；先确认余额够用，再进下一步开始配置。'}
+                    : '抢占式不生成订单，开机器时按市场价从账户余额按秒扣钱；可能被阿里云回收，先确认余额够用，再进下一步开始配置。'}
                 </p>
                 <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]">
                   <div className="space-y-4">
@@ -1757,7 +1893,7 @@ export function AISetupPage() {
                       index={1}
                       title="确认地域与套餐"
                       ok
-                      detail={`${selectedRegion?.name || state.region || '待选'} · ${state.billing === 'payg' ? '按量付费' : (TERMS.find((t) => t.id === state.term)?.label || '1 个月')} · ${state.bandwidth} Mbps`}
+                      detail={`${selectedRegion?.name || state.region || '待选'} · ${state.billing === 'payg' ? '抢占式' : (TERMS.find((t) => t.id === state.term)?.label || '1 个月')} · ${state.bandwidth} Mbps`}
                     />
                     {state.billing === 'five-years' ? (
                       <>
@@ -1788,7 +1924,7 @@ export function AISetupPage() {
                         title="检查账户余额"
                         ok={balance !== null && balance >= 100}
                         active={!balanceChecked}
-                        detail={!balanceChecked ? '正在查询…' : balance === null ? '余额查询失败，稍后重试。' : `当前余额 ${balance} 元${balance < 100 ? '，不够开按量付费的机器。' : '，可以继续。'}`}
+                        detail={!balanceChecked ? '正在查询…' : balance === null ? '余额查询失败，稍后重试。' : `当前余额 ${balance} 元${balance < 100 ? '，不够开抢占式的机器。' : '，可以继续。'}`}
                       />
                     )}
                   </div>
@@ -1797,7 +1933,15 @@ export function AISetupPage() {
 
                 {state.billing === 'five-years' ? (
                   <div className="rounded-lg border border-border p-4 text-sm">
-                    {deployState?.status === 'error' ? (
+                    {abandoned ? (
+                      <>
+                        <p className="font-medium text-foreground-strong">已放弃购买</p>
+                        <p className="mt-1 text-foreground-muted">{deployState?.notice || '自动下单已停止，本轮云侧临时资源已清理。'}</p>
+                        <div className="mt-3">
+                          <button type="button" className="rounded-lg border border-border px-5 py-2.5 text-sm" onClick={retryOrder} disabled={orderRunning}>重新下单</button>
+                        </div>
+                      </>
+                    ) : deployState?.status === 'error' ? (
                       <>
                         <p className="font-semibold text-error">订单流程报错：{deployState.error || deployState.notice || '未知原因'}</p>
                         <p className="mt-1 text-foreground-muted">
@@ -1821,12 +1965,7 @@ export function AISetupPage() {
                         <p className="font-medium text-foreground-strong">等待付款</p>
                         <p className="mt-1 text-foreground-muted">未支付订单已创建，去阿里云账单页付款。页面会自动检测，也可以手动检查。</p>
                         {state.orderId ? <p className="mt-2 text-foreground-strong">订单号：{state.orderId}</p> : null}
-                        <div className="mt-3 flex flex-wrap gap-3">
-                          <a className="inline-flex items-center justify-center rounded-lg bg-primary px-5 py-2.5 font-medium text-primary-foreground" href={BILL_LINK} target="_blank" rel="noreferrer">去账单页付款</a>
-                          <button type="button" className="rounded-lg border border-border px-5 py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-50" onClick={() => void checkPayment()} disabled={paymentChecking}>
-                            {paymentChecking ? '正在检查…' : '我已付款，重新检查'}
-                          </button>
-                        </div>
+                        <PaymentActions checking={paymentChecking} onCheck={() => void checkPayment()} />
                       </>
                     ) : Boolean(state.orderId) ? (
                       <p className="font-medium text-foreground-strong">订单已就绪，点「下一步」开始配置。</p>
@@ -1840,6 +1979,13 @@ export function AISetupPage() {
                         ) : null}
                       </>
                     )}
+                    {!abandoned && deployState?.status !== 'done' ? (
+                      <div className="mt-3">
+                        <button type="button" className="rounded-lg border border-border px-5 py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-50" onClick={() => void abandonPurchase()} disabled={abandonRunning || orderRunning || deployState?.status === 'running'}>
+                          {abandonRunning ? '正在取消并清理…' : '放弃购买'}
+                        </button>
+                      </div>
+                    ) : null}
                     {notifyStatus ? <p className="mt-3 text-sm text-foreground-muted">{notifyStatus}</p> : null}
                     {deployPollError ? (
                       <div className="mt-3 rounded-lg border border-border p-3">
@@ -1872,7 +2018,7 @@ export function AISetupPage() {
                       </>
                     ) : balance < 100 ? (
                       <>
-                        <p className="font-semibold text-error">当前余额 {balance} 元，不够开按量付费的机器。请先去阿里云充值，充完回来重新检查，再从这一步继续。</p>
+                        <p className="font-semibold text-error">当前余额 {balance} 元，不够开抢占式的机器。可以先去阿里云充值，再到下一步；余额不足时自动配置的预检会直接拦下，不会创建任何资源，充值后点「重试这一步」接着来。</p>
                         <div className="mt-3 flex flex-wrap gap-3">
                           <a className="inline-flex items-center justify-center rounded-lg bg-primary px-5 py-2.5 font-medium text-primary-foreground" href={RECHARGE_LINK} target="_blank" rel="noreferrer">去阿里云充值</a>
                           <button type="button" className="rounded-lg border border-border px-5 py-2.5" onClick={runBillingFlow}>充好了，重新检查</button>
@@ -1881,7 +2027,7 @@ export function AISetupPage() {
                     ) : (
                       <>
                         <p className="font-medium text-foreground-strong">余额充足（{balance} 元），可以继续了。</p>
-                        <p className="mt-1 text-foreground-muted">按量付费不用先付款，下一步会直接开机器，按实际用量扣费。</p>
+                        <p className="mt-1 text-foreground-muted">抢占式不用先付款，下一步会按市场价开机器、按秒扣费；阿里云可能提前 5 分钟通知后回收实例，回收后隧道会断，想长期稳定可选包年包月。</p>
                       </>
                     )}
                   </div>
@@ -1892,6 +2038,7 @@ export function AISetupPage() {
             {state.step === 8 && (
               <>
                 <p className="text-foreground-muted">接下来是自动化流程：脚本会把服务器、公网 IP、frps 和插件配置一次做完；出问题会通知 AI 处理。这一步会真实创建云资源、产生费用。</p>
+                <p className="text-foreground-muted">脚本会在这台电脑上下载 frps、frpc 和阿里云命令行工具，再装到你自己的服务器上。Windows 的杀毒软件可能把它们误报成风险、甚至直接删掉，这是误报；真遇到不用自己删文件、也不要去关防护，回盯流程的对话说一声，AI 会接手处理。</p>
                 {lanPort && lanPort !== 51887 ? (
                   <div className="rounded-lg border border-error p-4 text-sm">
                     <p className="text-error">本机面板现在监听 {lanPort}，一键搭建的隧道固定连 51887；先把控制台里的局域网端口改回 51887，再点开始配置，否则装完手机也连不上。</p>
@@ -1922,8 +2069,11 @@ export function AISetupPage() {
 
                 {deployState?.status === 'error' ? (
                   <div className="rounded-lg border border-error p-4 text-sm">
-                    <p className="text-error">流程卡在「{failedStepLabel || '某一步'}」：{deployState.error || deployState.notice || '未知原因'}</p>
-                    <p className="mt-1 text-foreground-muted">已经通知 AI。回 DSH 工作区里那条一键搭建对话看原因和处理进度，这里会自动刷新。也可以点下面「重试这一步」，或让 AI 修好后再继续。</p>
+                    <p className="text-error">流程卡在「{failedStepLabel || '某一步'}」：{paymentTimedOut ? (deployState.notice || deployState.error) : (deployState.error || deployState.notice || '未知原因')}</p>
+                    <p className="mt-1 text-foreground-muted">{paymentTimedOut ? '已经通知 AI。按上面的超时提示处理，这里会自动刷新。' : '已经通知 AI。回 DSH 工作区里那条一键搭建对话看原因和处理进度，这里会自动刷新。也可以点下面「重试这一步」，或让 AI 修好后再继续。'}</p>
+                    {paymentTimedOut ? (
+                      <PaymentActions checking={paymentChecking} onCheck={() => void checkPayment()} />
+                    ) : null}
                     <div className="mt-3 flex flex-wrap gap-2">
                       <button type="button" className="rounded-lg border border-border px-4 py-2 text-sm" onClick={() => void notifyFailure(`请 AI 看一下第八步：卡在「${failedStepLabel || '未知步骤'}」，${deployState.error || deployState.notice || ''}`, true)}>再叫一次 AI</button>
                       {failedAction ? (
@@ -1948,10 +2098,7 @@ export function AISetupPage() {
                   <div className="rounded-lg border border-border p-4 text-sm">
                     <p className="font-medium text-foreground-strong">等待付款</p>
                     <p className="mt-1 text-foreground-muted">未支付订单已创建，去阿里云账单页付款；页面会自动检测。</p>
-                    <div className="mt-3 flex flex-wrap gap-3">
-                      <a className="inline-flex items-center justify-center rounded-lg bg-primary px-5 py-2.5 font-medium text-primary-foreground" href={BILL_LINK} target="_blank" rel="noreferrer">去账单页付款</a>
-                      <button type="button" className="rounded-lg border border-border px-5 py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-50" onClick={() => void checkPayment()} disabled={paymentChecking}>{paymentChecking ? '正在检查…' : '我已付款，重新检查'}</button>
-                    </div>
+                    <PaymentActions checking={paymentChecking} onCheck={() => void checkPayment()} />
                   </div>
                 ) : (
                   <div className="flex flex-wrap justify-end gap-3">
@@ -1982,7 +2129,7 @@ export function AISetupPage() {
             {state.step === 9 && state.serverIp ? (
               <div className="rounded-lg border border-border p-4 text-sm">
                 <p className="font-medium">全部配置完成</p>
-                <p className="mt-1 text-foreground-muted">服务器和专属隧道已经就绪，线路会自动下发到手机，不用重新扫码。凭证由阿里云 CLI 自动管理并续期，不用再手动维护。</p>
+                <p className="mt-1 text-foreground-muted">服务器和专属隧道已经就绪。已经配过对的手机会靠心跳自动收到这条线路，不用重新扫码；第一次配对的手机请在隧道就绪后回 App 点「重新扫」，扫面板上的最新二维码。凭证由阿里云 CLI 自动管理并续期，不用再手动维护。</p>
                 <div className="mt-3 flex flex-wrap justify-center gap-3">
                   <button type="button" className="rounded-lg bg-primary px-5 py-2.5 text-primary-foreground" onClick={() => window.location.assign(`${panelApiUrl(NETWORK_TARGET)}?welcome=1`)}>查看我的网络</button>
                 </div>
@@ -2036,10 +2183,10 @@ export function AISetupPage() {
             <div className="mt-4 rounded-lg bg-background-muted p-4 text-sm leading-7">
               <p>地区：{selectedRegion?.name || '-'}</p>
               <p>线路：{state.scope === 'cn' ? '国内' : '海外'}</p>
-              <p>模式：{state.billing === 'payg' ? '按量付费' : '包年包月'}</p>
+              <p>模式：{state.billing === 'payg' ? '抢占式' : '包年包月'}</p>
               {state.billing !== 'payg' ? <p>时长：{TERMS.find((t) => t.id === state.term)?.label || '-'}</p> : null}
               <p>带宽：{state.bandwidth} Mbps</p>
-              <p>价格：{state.billing === 'payg' ? (hourlyPrice ? `${hourlyPrice.toFixed(4)} 元/小时` : '按量计费') : (termPrice ? `${termPrice} 元` : '价格查询中')}</p>
+              <p>价格：{state.billing === 'payg' ? (hourlyPrice ? `${hourlyPrice.toFixed(4)} 元/小时（抢占式市场价，按秒计费）` : '抢占式价格查询中') : (termPrice ? `${termPrice} 元` : '价格查询中')}</p>
             </div>
             {!selectedRegion ? (
               <p className="mt-4 text-sm text-error">地区还没选好，先回去选一个再继续。</p>

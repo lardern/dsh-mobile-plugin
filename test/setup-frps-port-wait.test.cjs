@@ -1,3 +1,9 @@
+// 本次改动：反馈 7326:22033 —— 补预取与部署并发进 resolveFrpsBytes 的在飞合并回归：只下一次、不校验/删半截包。
+// 本次改动：反馈 7280:21887 —— 补 frps 下载混合失败（文件系统错＋证书/DNS/空闲超时）不误附安全软件提示的回归。
+// 本次改动：反馈 7237:21741 —— 钉死 sshUpload 走 stdin 上传，不能带 -n；非交互命令才关 stdin。
+// 本次改动：frps 下载后的解包改用下载器留下的内存字节，不再读第二遍盘；补「归档下完即被隔离」与「缓存读不出要重下」两条回归。
+// 本次改动：反馈 5843 —— 补 frps 不落本机盘、经 ssh stdin 直传的回归：本机部署目录没有 frps、stdin 内容就是解出的字节、上传失败给人话；校验过的归档留作缓存，命中时不下载、坏包才重下。
+// 本次改动：反馈 5760:17382 —— 补 frps 下载全源失败按文件系统错补安全软件人话（纯网络错不补）；等链路有进展就续等，链路晚到判成功。
 // 本次改动：反馈 5715:17233 —— 补 scp 在 existsSync 之后才 stat 到文件被删的回归：缺失文件给人话，不再直出原始 stat。
 // 2026-12-20：反馈 5661:17007 —— 补 prepareFiles 内存解包回归：从校验过的 buffer 解出 frps，系统 tar 零调用。
 // 2026-12-20：反馈 5643:16904 —— 补 frps 半截包跨调用续传与身份守卫的回归用例。
@@ -25,6 +31,7 @@ const zlib = require('node:zlib');
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-setup-frps-wait-'));
 process.env.DSH_HOME = HOME;
 const serverPromise = import('../lib/agent/setup-deploy-server.js');
+const FRPS_BYTES = Buffer.from('FAKE-FRPS-BINARY-FROM-MEMORY');
 
 /** 造一个 ustar 头，照 frpc-provision.test.cjs 的同类写法。 */
 function tarHeader(name, size, mode = 0o755, type = '0') {
@@ -81,7 +88,7 @@ function compileWithPrepareFiles(onExec) {
     const mod = new Module(filename, module);
     mod.filename = filename;
     mod.paths = Module._nodeModulePaths(path.dirname(filename));
-    mod._compile(`${source}\nmodule.exports.prepareFiles = prepareFiles;\n`, filename);
+    mod._compile(`${source}\nmodule.exports.prepareFiles = prepareFiles;\nmodule.exports.resolveFrpsBytes = resolveFrpsBytes;\n`, filename);
     return { exports: mod.exports, calls };
   } finally {
     childProcess.execFile = original;
@@ -96,17 +103,40 @@ function seedSetup() {
   fs.writeFileSync(path.join(HOME, 'mobile-setup-state.json'), JSON.stringify({ serverIp: '192.0.2.10' }));
 }
 
+/** 编译一份带 sshUpload 导出的 setup-deploy-server；execFile 在加载前就换成假体。 */
+function compileWithSshUpload(onExec) {
+  const filename = path.join(__dirname, '..', 'lib', 'agent', 'setup-deploy-server.js');
+  const source = fs.readFileSync(filename, 'utf8');
+  const original = childProcess.execFile;
+  childProcess.execFile = onExec;
+  try {
+    const mod = new Module(filename, module);
+    mod.filename = filename;
+    mod.paths = Module._nodeModulePaths(path.dirname(filename));
+    mod._compile(`${source}\nmodule.exports.sshUpload = sshUpload;\n`, filename);
+    return mod.exports;
+  } finally {
+    childProcess.execFile = original;
+  }
+}
+
 function fakeDeps() {
   const commands = [];
+  const uploads = [];
+  const scpCalls = [];
   return {
     commands,
+    uploads,
+    scpCalls,
+    resolveFrps: async () => FRPS_BYTES,
+    uploadFn: async (ip, remotePath, bytes) => { uploads.push({ ip, remotePath, bytes }); return ''; },
     sshFn: async (_ip, command) => {
       commands.push(command);
       if (command === 'id -un') return 'alpine';
       if (command.includes('install.sh')) return 'frps version 0.72.0\n';
       return '';
     },
-    scpFn: async () => '',
+    scpFn: async (_ip, files) => { scpCalls.push(files); return ''; },
   };
 }
 
@@ -123,9 +153,9 @@ test('端口晚几秒才通：前两次失败后第三次成功，stepFrps 不�
     probe: async (h, p) => { singleCalls.push([h, p]); return results.shift(); },
     pause: async (ms) => { pauses.push(ms); },
   });
-  const { sshFn, scpFn, commands } = fakeDeps();
+  const { sshFn, scpFn, uploadFn, resolveFrps, commands } = fakeDeps();
 
-  const secret = await stepFrps({ sshFn, scpFn, probe });
+  const secret = await stepFrps({ sshFn, scpFn, uploadFn, resolveFrps, probe });
 
   assert.match(secret, /^[0-9a-f]{48}$/);
   assert.equal(singleCalls.length, 3, '失败两次后第三次探到通就该往下走');
@@ -149,10 +179,10 @@ test('端口始终连不通：到重试上限就停，安全组与本机出站 7
     probe: async () => { singleCalls += 1; return false; },
     pause: async (ms) => { pauses.push(ms); },
   });
-  const { sshFn, scpFn } = fakeDeps();
+  const { sshFn, scpFn, uploadFn, resolveFrps } = fakeDeps();
 
   // 需求变更：本机按目的端口拦出站 7000 时服务器侧一切正常，固定提示检查安全组会把排查引错方向。
-  await assert.rejects(stepFrps({ sshFn, scpFn, probe }), (error) => {
+  await assert.rejects(stepFrps({ sshFn, scpFn, uploadFn, resolveFrps, probe }), (error) => {
     assert.match(error.message, /安全组未放行/, '仍要保留安全组这个可能');
     assert.match(error.message, /本机\/当前网络按目的端口拦截出站 7000/, '并列给出本机出站被拦的可能');
     assert.match(error.message, /换网络/, '给出换网络的动作');
@@ -198,7 +228,7 @@ test('实例刚 Running 时 sshd 未就绪：前两次 Connection closed 后第�
   let probeCalls = 0;
   const probe = async () => { probeCalls += 1; return true; };
 
-  const secret = await stepFrps({ sshFn, scpFn: base.scpFn, waitSsh, probe });
+  const secret = await stepFrps({ sshFn, scpFn: base.scpFn, uploadFn: base.uploadFn, resolveFrps: base.resolveFrps, waitSsh, probe });
 
   assert.match(secret, /^[0-9a-f]{48}$/);
   assert.equal(calls, 3, '前两次失败后第三次探活成功就该往下走');
@@ -223,7 +253,7 @@ test('SSH 始终连不上：到重试上限就停，报「检查安全组/密钥
     pause: async (ms) => { pauses.push(ms); },
   });
 
-  const error = await stepFrps({ sshFn, scpFn: base.scpFn, waitSsh }).then(
+  const error = await stepFrps({ sshFn, scpFn: base.scpFn, uploadFn: base.uploadFn, resolveFrps: base.resolveFrps, waitSsh }).then(
     () => null,
     (caught) => caught,
   );
@@ -250,7 +280,7 @@ test('SSH 就绪等待排在解包/准备本机文件之前：等的时候本机
     if (command === 'id -un' && seenDuringWait === null) seenDuringWait = fs.readdirSync(dir);
     return base.sshFn(ip, command);
   };
-  const secret = await stepFrps({ sshFn, scpFn: base.scpFn, probe: async () => true });
+  const secret = await stepFrps({ sshFn, scpFn: base.scpFn, uploadFn: base.uploadFn, resolveFrps: base.resolveFrps, probe: async () => true });
 
   assert.match(secret, /^[0-9a-f]{48}$/);
   assert.ok(seenDuringWait, '首次 SSH 探活必须发生过');
@@ -275,7 +305,7 @@ test('解包后文件被删：scp 前逐个确认，缺文件给人话而不是�
   };
   const scpFn = async () => { scpCalls += 1; return ''; };
 
-  await assert.rejects(stepFrps({ sshFn, scpFn, probe: async () => true }), (error) => {
+  await assert.rejects(stepFrps({ sshFn, scpFn, uploadFn: base.uploadFn, resolveFrps: base.resolveFrps, probe: async () => true }), (error) => {
     assert.match(error.message, /frps\.init/, '说清少了哪个文件');
     assert.match(error.message, /安全软件/, '给出多半是安全软件按内容删除的判断');
     assert.match(error.message, /信任\/排除项后重试这一步/, '给出可执行的下一步');
@@ -284,6 +314,113 @@ test('解包后文件被删：scp 前逐个确认，缺文件给人话而不是�
   });
   assert.equal(scpCalls, 0, '缺文件就不该再交给 scp');
   assert.ok(!base.commands.some((command) => command.includes('install.sh')), '没传上去就不该继续装');
+});
+
+test('frps 二进制全程不写本机部署目录，经 ssh stdin 原样上传', async () => {
+  const dir = path.join(HOME, 'mobile-deploy-frp');
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(HOME, 'mobile-setup-state.json'), JSON.stringify({ serverIp: '192.0.2.10' }));
+  const { stepFrps } = await serverPromise;
+
+  const writes = [];
+  const originalWrite = fs.writeFileSync;
+  const originalCopy = fs.copyFileSync;
+  fs.writeFileSync = (file, ...rest) => { writes.push(String(file)); return originalWrite.call(fs, file, ...rest); };
+  fs.copyFileSync = (src, dest, ...rest) => { writes.push(String(dest)); return originalCopy.call(fs, src, dest, ...rest); };
+  const deps = fakeDeps();
+  try {
+    await stepFrps({
+      sshFn: deps.sshFn,
+      scpFn: deps.scpFn,
+      uploadFn: deps.uploadFn,
+      resolveFrps: deps.resolveFrps,
+      probe: async () => true,
+    });
+  } finally {
+    fs.writeFileSync = originalWrite;
+    fs.copyFileSync = originalCopy;
+  }
+
+  assert.deepEqual(writes.filter((file) => path.basename(file) === 'frps'), [],
+    '没有任何 writeFileSync/copyFileSync 把 frps 写进本机部署目录');
+  assert.equal(fs.existsSync(path.join(dir, 'frps')), false, '部署目录里始终没有 frps 可被安全软件删');
+  assert.equal(deps.uploads.length, 1, 'frps 单独走一次上传');
+  assert.equal(deps.uploads[0].remotePath, '/tmp/dsh-frp/frps', '写到服务器上的临时安装目录');
+  assert.equal(Buffer.compare(deps.uploads[0].bytes, FRPS_BYTES), 0, '上传的就是内存里解出的那份字节');
+  assert.equal(deps.scpCalls.length, 1, '小配置文件仍走 scp');
+  assert.deepEqual(deps.scpCalls[0].map((file) => path.basename(file)).sort(),
+    ['frps.init', 'frps.toml', 'install.sh'], 'scp 只传三份小配置，不再传 frps');
+});
+
+test('sshUpload 走 ssh stdin：命令是 cat > 远端路径，stdin 收到的就是解出的字节', async () => {
+  const calls = [];
+  let fed = null;
+  const loaded = compileWithSshUpload((bin, args, opts, cb) => {
+    calls.push({ bin, args, opts });
+    cb(null, '', '');
+    return { stdin: { on() {}, end(bytes) { fed = bytes; } } };
+  });
+  const bytes = Buffer.from('FRPS-BYTES-VIA-STDIN');
+  await loaded.sshUpload('192.0.2.10', '/tmp/dsh-frp/frps', bytes);
+
+  assert.equal(calls.length, 1, '一次 ssh 就够了，不再先落盘再 scp');
+  assert.match(String(calls[0].bin), /ssh(\.exe)?$/);
+  assert.ok(!calls[0].args.includes('-n'), '上传路径要靠 stdin 传 21MB frps，不能带 -n');
+  assert.equal(calls[0].args.at(-1), 'cat > /tmp/dsh-frp/frps', '远端用 cat 把 stdin 写进安装目录');
+  assert.ok(Number(calls[0].opts?.timeout) >= 5 * 60_000, '21MB 上行至少给 5 分钟预算');
+  assert.equal(Buffer.compare(fed, bytes), 0, 'stdin 里就是内存中那份二进制');
+});
+
+/** 让 sshUpload 拿到指定的失败，用来验给人看的文案。 */
+async function uploadFailureWith(stderr, { killed = false } = {}) {
+  const loaded = compileWithSshUpload((bin, _args, _opts, cb) => {
+    const error = new Error('Command failed: ssh -i key alpine@192.0.2.10 cat > /tmp/dsh-frp/frps');
+    if (killed) { error.killed = true; error.signal = 'SIGTERM'; }
+    cb(error, '', stderr);
+    return { stdin: { on() {}, end() {} } };
+  });
+  try {
+    await loaded.sshUpload('192.0.2.10', '/tmp/dsh-frp/frps', Buffer.from('x'));
+  } catch (error) {
+    return error;
+  }
+  throw new Error('上传应当失败');
+}
+
+test('上传失败分场景给人话：连不上、服务器写不进、超时都不甩原始 errno', async () => {
+  const connect = await uploadFailureWith('ssh: connect to host 192.0.2.10 port 22: Connection refused');
+  assert.match(connect.message, /连不上服务器 192\.0\.2\.10/, '说清连不上哪台');
+  assert.match(connect.message, /安全组放行 22/, '给出服务器侧检查项');
+  assert.match(connect.message, /本机网络拦了出站 22/, '给出本机网络这个常见原因');
+  assert.match(connect.message, /重试这一步/, '给出可执行的下一步');
+  assert.doesNotMatch(connect.message, /Connection refused|ECONNREFUSED/, '原始连接错误不直接甩给用户');
+
+  const write = await uploadFailureWith("sh: can't create /tmp/dsh-frp/frps: Permission denied");
+  assert.match(write.message, /服务器上写不进 \/tmp\/dsh-frp\/frps/, '说清服务器哪个路径写不进');
+  assert.match(write.message, /\/tmp 可写|磁盘没满/, '给出服务器侧检查项');
+  assert.doesNotMatch(write.message, /Permission denied|errno|EACCES/, '不把原始 errno 甩给用户');
+
+  const timeout = await uploadFailureWith('', { killed: true });
+  assert.match(timeout.message, /上传 frps 超时/, '超时明确说是上传超时');
+  assert.match(timeout.message, /5 分钟/, '写清预算');
+  assert.match(timeout.message, /重试/, '给出下一步动作');
+});
+
+test('上传失败就停：不再 scp 配置、不跑安装', async () => {
+  seedSetup();
+  const { stepFrps } = await serverPromise;
+  const deps = fakeDeps();
+  let scpCalls = 0;
+  await assert.rejects(stepFrps({
+    sshFn: deps.sshFn,
+    scpFn: async () => { scpCalls += 1; return ''; },
+    uploadFn: async () => { throw new Error('连不上服务器 192.0.2.10：确认实例在运行'); },
+    resolveFrps: deps.resolveFrps,
+    probe: async () => true,
+  }), /连不上服务器/);
+  assert.equal(scpCalls, 0, 'frps 没上传成功就不该再传配置');
+  assert.ok(!deps.commands.some((command) => command.includes('install.sh')), '也不该继续装');
 });
 
 test('scp 真正 stat 时文件已被删：按缺失文件给人话，不直出 stat；文件都在时保持原样', async () => {
@@ -299,7 +436,7 @@ test('scp 真正 stat 时文件已被删：按缺失文件给人话，不直出 
     cb(new Error('exit 1'), '', statError());
     return true;
   });
-  await assert.rejects(removed.exports.stepFrps({ sshFn, probe: async () => true }), (error) => {
+  await assert.rejects(removed.exports.stepFrps({ sshFn, resolveFrps: async () => FRPS_BYTES, uploadFn: async () => '', probe: async () => true }), (error) => {
     assert.match(error.message, /frps\.init/, '说清少了哪个文件');
     assert.match(error.message, /mobile-deploy-frp/, '带上实际部署目录，方便去信任/排除项里找');
     assert.match(error.message, /安全软件/, '给出多半是安全软件按内容删除的判断');
@@ -315,7 +452,7 @@ test('scp 真正 stat 时文件已被删：按缺失文件给人话，不直出 
     cb(new Error('exit 1'), '', statError());
     return true;
   });
-  await assert.rejects(kept.exports.stepFrps({ sshFn, probe: async () => true }), (error) => {
+  await assert.rejects(kept.exports.stepFrps({ sshFn, resolveFrps: async () => FRPS_BYTES, uploadFn: async () => '', probe: async () => true }), (error) => {
     assert.match(error.message, /scp: stat local/, '文件都在时必须保留原始错误，便于排查真实原因');
     assert.doesNotMatch(error.message, /安全软件/, '不能把别的 stat 原因冒充成安全软件删除');
     return true;
@@ -391,24 +528,109 @@ test('校验读包始终失败：重试到上限给人话，不直出原始系�
   assert.deepEqual(pauses, [321, 321], '两次失败后各等一轮，第三次失败直接报');
 });
 
-test('frps 安装包下载走 frpc 同一条多源回退，且下完先校验再内存解包', () => {
+test('frps 安装包下载走 frpc 同一条多源回退，下完直接用下载时校验过的内存字节解包', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'agent', 'setup-deploy-server.js'), 'utf8');
   assert.match(source, /require\('\.\.\/frpc\/provision\.cjs'\)/, '校验值来自 provision，不在两处各写一份');
   assert.match(source, /baseUrlsOf\(\)/, '镜像表只认 provision 那一张');
   assert.match(source, /downloadAssetToFile\(/, '复用已有流式下载底座，不另写一套');
   assert.doesNotMatch(source, /exec\('curl'/, 'Windows 上 curl 的吊销检查不再挡路');
-  const dl = source.indexOf('await downloadFrpsArchive(archive,');
-  const verify = source.indexOf('verifyArchive(archive, asset.sha256)');
-  const extract = source.indexOf("extractTarGzEntry(bytes, 'frps')");
-  assert.ok(dl >= 0 && verify > dl && extract > verify, '顺序必须是多源下载 → sha256 校验 → 内存解包，坏包不能进解包');
+  // 2026-12-20：平台包（npm 镜像）这条新来源里也会出现同名的解包调用，顺序只认取字节那一段。
+  const inside = source.slice(source.indexOf('async function resolveFrpsBytesOnce'));
+  const dl = inside.indexOf('await downloadFrpsArchive(archive,');
+  // 归档命中时会先校验一次缓存；这里只认「重新下载之后」那一段。
+  const afterDownload = inside.slice(dl);
+  const extract = afterDownload.indexOf("extractTarGzEntry(bytes, 'frps')");
+  assert.ok(dl >= 0 && extract > 0, '多源下载拿到的字节必须直接进内存解包');
+  assert.doesNotMatch(afterDownload, /verifyArchive\(archive, asset\.sha256\)/,
+    '下载器已按同一 sha256 校验过，下载后不再读第二遍盘');
   assert.doesNotMatch(source, /exec\('tar'/, '不再让系统 tar 二次打开已校验的安装包');
 });
 
-test('prepareFiles 从校验过的 buffer 内存解出 frps，系统 tar 一次都不调', async () => {
+test('下载成功但归档随即被安全软件隔离：仍用内存字节解包并返回 frps', async () => {
   const { FRP_VERSION, ASSETS } = await import('../lib/frpc/provision.cjs');
-  const FRPS_BYTES = 'FAKE-FRPS-BINARY-FROM-MEMORY';
+  const EXPECTED = 'FRPS-AFTER-QUARANTINE';
+  const archiveBytes = makeTarGz([{ name: `frp_${FRP_VERSION}_linux_amd64/frps`, content: EXPECTED }]);
+  const asset = { ...ASSETS['linux-x64'], sha256: crypto.createHash('sha256').update(archiveBytes).digest('hex') };
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-setup-frps-quarantine-'));
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  try {
+    const archive = path.join(home, 'mobile-deploy-frp', 'frp.tar.gz');
+    const loaded = compileWithPrepareFiles();
+    const frps = await loaded.exports.resolveFrpsBytes({
+      asset,
+      fetchImpl: async (url) => {
+        if (String(url).includes('registry.npmmirror.com')) return { ok: false, status: 404 };
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => {
+            // 字节交给下载器后立刻把归档从盘上摘掉：流式校验仍通过，随后再读盘就是 ENOENT。
+            try { fs.rmSync(archive, { force: true }); } catch { /* Windows 上文件被句柄占着，读盘那步会另报错 */ }
+            return archiveBytes;
+          },
+        };
+      },
+    });
+
+    assert.equal(fs.existsSync(archive), false, '模拟安全软件隔离：下载后归档已不在盘上');
+    assert.equal(frps.toString('utf8'), EXPECTED, '仍从下载时的内存字节解出 frps，不因归档消失而终局失败');
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('盘上缓存读不出来：按缓存没了重下，不直接失败', async () => {
+  const { FRP_VERSION, ASSETS } = await import('../lib/frpc/provision.cjs');
+  const EXPECTED = 'FRPS-AFTER-UNREADABLE-CACHE';
+  const archiveBytes = makeTarGz([{ name: `frp_${FRP_VERSION}_linux_amd64/frps`, content: EXPECTED }]);
+  const asset = { ...ASSETS['linux-x64'], sha256: crypto.createHash('sha256').update(archiveBytes).digest('hex') };
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-setup-frps-locked-'));
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const archive = path.join(home, 'mobile-deploy-frp', 'frp.tar.gz');
+  const originalReadFileSync = fs.readFileSync;
+  try {
+    fs.mkdirSync(path.dirname(archive), { recursive: true });
+    fs.writeFileSync(archive, archiveBytes);
+    // 归档内容本身是对的，只是被安全软件占着读不出来（EACCES）：缓存这条路径必须放弃重下。
+    // 只锁前三次读（正好是 verifyArchive 的短重试上限），重下写回后读盘恢复正常。
+    let lockedReads = 3;
+    fs.readFileSync = function readFileSync(file, ...args) {
+      if (file === archive && lockedReads > 0) {
+        lockedReads -= 1;
+        throw Object.assign(new Error(`EACCES: permission denied, open '${archive}'`), { code: 'EACCES' });
+      }
+      return originalReadFileSync.call(fs, file, ...args);
+    };
+    const loaded = compileWithPrepareFiles();
+    const fetched = [];
+    const frps = await loaded.exports.resolveFrpsBytes({
+      asset,
+      fetchImpl: async (url) => {
+        fetched.push(String(url));
+        if (String(url).includes('registry.npmmirror.com')) return { ok: false, status: 404 };
+        return { ok: true, status: 200, arrayBuffer: async () => archiveBytes };
+      },
+    });
+
+    assert.equal(frps.toString('utf8'), EXPECTED, '缓存读不出来就重下，不报「读取 frps 下载包失败」');
+    assert.ok(fetched.some((url) => url.includes('github.com')), '按原有多源下载路径重下');
+  } finally {
+    fs.readFileSync = originalReadFileSync;
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('resolveFrpsBytes 从校验过的 buffer 内存解出 frps，系统 tar 一次都不调，也不落本机盘', async () => {
+  const { FRP_VERSION, ASSETS } = await import('../lib/frpc/provision.cjs');
+  const EXPECTED = 'FAKE-FRPS-BINARY-FROM-MEMORY';
   const archive = makeTarGz([
-    { name: `frp_${FRP_VERSION}_linux_amd64/frps`, content: FRPS_BYTES },
+    { name: `frp_${FRP_VERSION}_linux_amd64/frps`, content: EXPECTED },
     { name: `frp_${FRP_VERSION}_linux_amd64/LICENSE`, content: 'not-the-binary' },
   ]);
   const asset = { ...ASSETS['linux-x64'], sha256: crypto.createHash('sha256').update(archive).digest('hex') };
@@ -418,15 +640,196 @@ test('prepareFiles 从校验过的 buffer 内存解出 frps，系统 tar 一次�
   process.env.DSH_HOME = home;
   try {
     const loaded = compileWithPrepareFiles();
-    await loaded.exports.prepareFiles({
+    const frps = await loaded.exports.resolveFrpsBytes({
       asset,
       fetchImpl: async () => ({ ok: true, status: 200, arrayBuffer: async () => archive }),
     });
 
     assert.equal(loaded.calls.includes('tar'), false, '系统 tar 一次都不该被调用');
-    assert.equal(fs.readFileSync(path.join(home, 'mobile-deploy-frp', 'frps'), 'utf8'), FRPS_BYTES,
-      '写出的是从 buffer 内存解出的 frps 条目，不是同包里的别的文件');
+    assert.equal(frps.toString('utf8'), EXPECTED,
+      '拿到的是从 buffer 内存解出的 frps 条目，不是同包里的别的文件');
+    assert.equal(fs.existsSync(path.join(home, 'mobile-deploy-frp', 'frps')), false,
+      '解出的二进制只留在内存，本机部署目录里没有 frps');
+    assert.ok(fs.existsSync(path.join(home, 'mobile-deploy-frp', 'frp.tar.gz')),
+      '校验过的归档留着当预取缓存，装完也不删');
   } finally {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('本机已有校验过的归档：直接内存解出，不再触发任何下载', async () => {
+  const { FRP_VERSION, ASSETS } = await import('../lib/frpc/provision.cjs');
+  const EXPECTED = 'FRPS-FROM-CACHED-ARCHIVE';
+  const archiveBytes = makeTarGz([{ name: `frp_${FRP_VERSION}_linux_amd64/frps`, content: EXPECTED }]);
+  const asset = { ...ASSETS['linux-x64'], sha256: crypto.createHash('sha256').update(archiveBytes).digest('hex') };
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-setup-frps-cache-'));
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  try {
+    const dir = path.join(home, 'mobile-deploy-frp');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'frp.tar.gz'), archiveBytes);
+    const loaded = compileWithPrepareFiles();
+    const fetched = [];
+    const frps = await loaded.exports.resolveFrpsBytes({
+      asset,
+      fetchImpl: async (url) => { fetched.push(String(url)); throw new Error('归档已校验，不该再下载'); },
+    });
+
+    assert.equal(frps.toString('utf8'), EXPECTED, '从盘上的归档内存解出 frps');
+    assert.deepEqual(fetched, [], 'sha256 对得上就一次网络都不发');
+    assert.ok(fs.existsSync(path.join(dir, 'frp.tar.gz')), '归档继续留着给下次用');
+    assert.equal(fs.existsSync(path.join(dir, 'frps')), false, '仍然不落 frps 二进制');
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('归档残缺或 sha256 对不上：丢掉旧包按原路径重下，下完留作缓存', async () => {
+  const { FRP_VERSION, ASSETS } = await import('../lib/frpc/provision.cjs');
+  const EXPECTED = 'FRPS-AFTER-REDOWNLOAD';
+  const archiveBytes = makeTarGz([{ name: `frp_${FRP_VERSION}_linux_amd64/frps`, content: EXPECTED }]);
+  const asset = { ...ASSETS['linux-x64'], sha256: crypto.createHash('sha256').update(archiveBytes).digest('hex') };
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-setup-frps-cache-'));
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  try {
+    const dir = path.join(home, 'mobile-deploy-frp');
+    fs.mkdirSync(dir, { recursive: true });
+    const archive = path.join(dir, 'frp.tar.gz');
+    fs.writeFileSync(archive, 'TRUNCATED-ARCHIVE');
+    const loaded = compileWithPrepareFiles();
+    const fetched = [];
+    const frps = await loaded.exports.resolveFrpsBytes({
+      asset,
+      fetchImpl: async (url) => {
+        fetched.push(String(url));
+        if (String(url).includes('registry.npmmirror.com')) throw new Error('镜像不通');
+        return { ok: true, status: 200, arrayBuffer: async () => archiveBytes };
+      },
+    });
+
+    assert.equal(frps.toString('utf8'), EXPECTED, '坏归档不能拿来解包，必须重下');
+    assert.ok(fetched.some((url) => url.includes('github.com')), '走原有多源下载路径');
+    assert.equal(Buffer.compare(fs.readFileSync(archive), archiveBytes), 0, '重下的好包落盘留着');
+    assert.equal(fs.existsSync(path.join(dir, 'frps')), false, '仍然不落 frps 二进制');
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('预取与部署同时进 resolveFrpsBytes：在飞合并成一份下载，不互相校验/删半截包', async () => {
+  const { FRP_VERSION, ASSETS } = await import('../lib/frpc/provision.cjs');
+  const EXPECTED = 'FRPS-CONCURRENT-INFLIGHT';
+  const archiveBytes = makeTarGz([{ name: `frp_${FRP_VERSION}_linux_amd64/frps`, content: EXPECTED }]);
+  const asset = { ...ASSETS['linux-x64'], sha256: crypto.createHash('sha256').update(archiveBytes).digest('hex') };
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-setup-frps-inflight-'));
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const archive = path.join(home, 'mobile-deploy-frp', 'frp.tar.gz');
+  const original = {
+    readFileSync: fs.readFileSync,
+    openSync: fs.openSync,
+    closeSync: fs.closeSync,
+    rmSync: fs.rmSync,
+  };
+  const stats = { fetches: 0, downloads: 0, verifies: 0, writes: 0, deletes: 0, fsErrors: [] };
+  const writers = new Set();
+  let firstChunkWritten;
+  const firstChunkOnDisk = new Promise((resolve) => { firstChunkWritten = resolve; });
+  let releaseDownload;
+  const releaseGate = new Promise((resolve) => { releaseDownload = resolve; });
+  try {
+    fs.readFileSync = function readFileSync(file, ...args) {
+      if (file === archive) {
+        stats.verifies += 1;
+        // 模拟 Windows 现场：另一路还在写半截包时，读盘/删除就是 EPERM。
+        if (writers.size > 0) {
+          const error = Object.assign(new Error(`EPERM: operation not permitted, open '${archive}'`), { code: 'EPERM' });
+          stats.fsErrors.push(error.code);
+          throw error;
+        }
+      }
+      return original.readFileSync.call(fs, file, ...args);
+    };
+    fs.openSync = function openSync(file, flags, ...args) {
+      if (file === archive && String(flags).includes('w')) {
+        stats.writes += 1;
+        if (writers.size > 0) {
+          const error = Object.assign(new Error(`EPERM: operation not permitted, open '${archive}'`), { code: 'EPERM' });
+          stats.fsErrors.push(error.code);
+          throw error;
+        }
+      }
+      const fd = original.openSync.call(fs, file, flags, ...args);
+      if (file === archive) writers.add(fd);
+      return fd;
+    };
+    fs.closeSync = function closeSync(fd) {
+      writers.delete(fd);
+      return original.closeSync.call(fs, fd);
+    };
+    fs.rmSync = function rmSync(file, ...args) {
+      // 只在真有文件被删时记账：下载开头的 force rm 对不存在的归档是空操作。
+      if (file === archive && original.existsSync(archive)) stats.deletes += 1;
+      return original.rmSync.call(fs, file, ...args);
+    };
+
+    const loaded = compileWithPrepareFiles();
+    const fetchImpl = async (url) => {
+      stats.fetches += 1;
+      if (String(url).includes('registry.npmmirror.com')) return { ok: false, status: 404 };
+      stats.downloads += 1;
+      let first = true;
+      return {
+        ok: true,
+        status: 200,
+        body: (async function* () {
+          yield archiveBytes.subarray(0, 16);
+          if (first) {
+            first = false;
+            // 第一块已落盘：归档存在但只是半截，部署口正好这时进来。
+            firstChunkWritten();
+            await releaseGate;
+          }
+          yield archiveBytes.subarray(16);
+        })(),
+      };
+    };
+
+    // 后台预取与部署第 5 步并发进入同一个 resolveFrpsBytes。
+    const prefetch = loaded.exports.resolveFrpsBytes({ asset, fetchImpl });
+    await firstChunkOnDisk;
+    const deploy = loaded.exports.resolveFrpsBytes({ asset, fetchImpl });
+    const settled = Promise.allSettled([prefetch, deploy]);
+    // 给第二路足够时间走完「校验短重试→重下」，有竞态就必然撞上正在写的第一路。
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    releaseDownload();
+    const [fromPrefetch, fromDeploy] = await settled;
+
+    assert.equal(stats.fetches, 2, '只走一遍平台包探源 + 一遍归档下载');
+    assert.equal(stats.downloads, 1, '底层只下载一次');
+    assert.equal(stats.writes, 1, '归档只写一次');
+    assert.equal(stats.verifies, 0, '没有第二路去校验正在写的半截包');
+    assert.equal(stats.deletes, 0, '没有删掉正在写的半截包');
+    assert.deepEqual(stats.fsErrors, [], '没有 EPERM/占用错误');
+    assert.equal(fromPrefetch.status, 'fulfilled', String(fromPrefetch.reason?.message || fromPrefetch.reason));
+    assert.equal(fromDeploy.status, 'fulfilled', String(fromDeploy.reason?.message || fromDeploy.reason));
+    assert.equal(fromPrefetch.value, fromDeploy.value, '两路拿到同一份 frps 字节');
+    assert.equal(fromDeploy.value.toString('utf8'), EXPECTED);
+    assert.equal(Buffer.compare(original.readFileSync(archive), archiveBytes), 0, '落盘归档完整');
+  } finally {
+    releaseDownload();
+    fs.readFileSync = original.readFileSync;
+    fs.openSync = original.openSync;
+    fs.closeSync = original.closeSync;
+    fs.rmSync = original.rmSync;
     if (previous === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = previous;
     fs.rmSync(home, { recursive: true, force: true });
@@ -471,6 +874,71 @@ test('frps 安装包所有源都坏：逐源尝试后报错，坏字节不落盘
   await assert.rejects(downloadFrpsArchive(archive, { fetchImpl, asset }), /个源均失败/);
   assert.equal(calls, baseUrlsOf().length, '每条源都要给一次机会');
   assert.equal(fs.existsSync(archive), false, '校验不符的字节必须当场删掉');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('frps 安装包全源都是文件系统错：保留逐源原文，再补安全软件排除项的人话', async () => {
+  const { downloadFrpsArchive } = await serverPromise;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-frps-download-'));
+  const archive = path.join(dir, 'frp.tar.gz');
+  const asset = { file: 'x.tar.gz', sha256: 'f'.repeat(64) };
+  const fetchImpl = async () => {
+    throw Object.assign(new Error(`EACCES: permission denied, open '${archive}'`), { code: 'EACCES' });
+  };
+
+  await assert.rejects(downloadFrpsArchive(archive, { fetchImpl, asset }), (error) => {
+    assert.match(error.message, /EACCES: permission denied/, '原始逐源文本要留着');
+    assert.match(error.message, /个源均失败/, '仍说清试过几条源');
+    assert.match(error.message, /安全软件把下载的包判成可疑文件删了或拦着/, '文件系统错要指向安全软件');
+    assert.match(error.message, /加进信任\/排除项后重试这一步/, '给出可照做的下一步');
+    return true;
+  });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('frps 安装包全源都是网络错：不拿安全软件当原因', async () => {
+  const { downloadFrpsArchive } = await serverPromise;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-frps-download-'));
+  const archive = path.join(dir, 'frp.tar.gz');
+  const asset = { file: 'x.tar.gz', sha256: 'f'.repeat(64) };
+  const fetchImpl = async () => {
+    throw new TypeError('fetch failed', { cause: new Error('connect ETIMEDOUT 140.82.112.3:443') });
+  };
+
+  await assert.rejects(downloadFrpsArchive(archive, { fetchImpl, asset }), (error) => {
+    assert.match(error.message, /ETIMEDOUT/, '网络错原因照旧透出');
+    assert.doesNotMatch(error.message, /安全软件/, '纯网络错不冒充成杀软拦截');
+    return true;
+  });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('frps 安装包混合失败（文件系统错＋证书/DNS/空闲超时）：不把整条失败甩给安全软件', async () => {
+  const { downloadFrpsArchive } = await serverPromise;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-frps-download-'));
+  const archive = path.join(dir, 'frp.tar.gz');
+  const asset = { file: 'x.tar.gz', sha256: 'f'.repeat(64) };
+  const causes = [
+    Object.assign(new Error(`EPERM: operation not permitted, open '${archive}'`), { code: 'EPERM' }),
+    new TypeError('fetch failed', { cause: new Error('unable to verify the first certificate') }),
+    new TypeError('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND ghfast.top') }),
+    new Error('本源 120 秒内没下完（本机时限，不是连不上）'),
+  ];
+  let calls = 0;
+  const fetchImpl = async () => {
+    throw causes[calls++];
+  };
+
+  await assert.rejects(downloadFrpsArchive(archive, { fetchImpl, asset }), (error) => {
+    assert.match(error.message, /4 个源均失败/);
+    assert.match(error.message, /EPERM: operation not permitted/, '文件系统错原文留着');
+    assert.match(error.message, /unable to verify the first certificate/, '证书错原文留着');
+    assert.match(error.message, /ENOTFOUND ghfast\.top/, 'DNS 错原文留着');
+    assert.match(error.message, /本源 120 秒内没下完/, '空闲超时原文留着');
+    assert.doesNotMatch(error.message, /安全软件/, '混合失败不误附安全软件归因');
+    return true;
+  });
+  assert.equal(calls, 4, '每条源都要给一次机会');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -639,4 +1107,42 @@ test('等链路到上限的报错：人话 + frp 原因/下载进度 + 可直接
     },
   );
   assert.equal(pauses.length, 1, '最后一次失败后不再多睡一轮');
+});
+
+test('等链路：状态显示还在下载/退避且字节递进时续等，链路晚到也判成功', async () => {
+  const { waitFrpLinked } = await serverPromise;
+  let polls = 0;
+  const fetchImpl = async (url) => {
+    if (!String(url).includes('/api/relay/status')) throw new Error('health timeout');
+    const index = polls;
+    polls += 1;
+    if (index === 5) {
+      return {
+        ok: true,
+        json: async () => ({ frp: { running: true, starting: false, retrying: false, remoteAddress: '192.0.2.10:51887', downloadedBytes: 8192 } }),
+      };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        frp: {
+          starting: index === 0,
+          retrying: index > 0,
+          downloadedBytes: index === 0 ? 0 : 1024 * index,
+          totalBytes: 8192,
+          error: 'still downloading frpc',
+        },
+      }),
+    };
+  };
+
+  const linked = await waitFrpLinked('127.0.0.1', 58782, '192.0.2.10', {
+    attempts: 3,
+    interval: 1,
+    fetchImpl,
+    pause: async () => {},
+  });
+
+  assert.equal(linked.remote, '192.0.2.10:51887', '下载有进展时不该被 80 秒静止窗口判死');
+  assert.equal(polls, 6, '一路等到远端地址出现');
 });

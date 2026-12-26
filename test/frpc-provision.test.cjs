@@ -1,4 +1,8 @@
+// 本次改动：钉住备用名只在同目录落一个固定名字、只复制已落盘字节。
+// 本次改动：换入缓存被安全软件/索引占着（EACCES 等）时短重试、不换源重下，仍失败报「缓存装不进去」。
+// 本次改动：硬上限触发时报硬上限时长；把文案改回空闲时长必须转红。
 // FRP 镜像坏响应逐源隔离，首源与响应体超时不能吃掉后源预算。
+// 2026-12-21：反馈 6012 —— 下载链路优先 IPv4；去掉这个偏好，新断言必须转红。
 'use strict';
 
 /**
@@ -15,6 +19,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const zlib = require('node:zlib');
+const http = require('node:http');
 
 const {
   FRP_VERSION,
@@ -27,6 +32,8 @@ const {
   resolveInstalled,
   extractTarGzEntry,
   extractZipEntry,
+  alternateBinaryPath,
+  prepareAlternateBinary,
   ensureFrpc,
   inspectFrpc,
 } = require('../lib/frpc/provision.cjs');
@@ -203,6 +210,21 @@ test('缓存命中：不联网，直接给路径', async () => {
   assert.equal(called, 0);
 });
 
+test('备用名固定在同目录且只复制已落盘字节：不新增文件、不重新下载', () => {
+  const root = tempDir();
+  const bin = path.join(root, 'frpc');
+  fs.writeFileSync(bin, 'VERIFIED-BYTES');
+  assert.equal(alternateBinaryPath(bin), path.join(root, 'frpc-alt'));
+  assert.equal(alternateBinaryPath(path.join(root, 'frpc.exe')), path.join(root, 'frpc-alt.exe'));
+  const alt = prepareAlternateBinary(bin);
+  assert.equal(alt, path.join(root, 'frpc-alt'));
+  assert.equal(fs.readFileSync(alt, 'utf8'), 'VERIFIED-BYTES', '备用名必须是同一份字节');
+  // 同一路径再次自愈只覆盖这个固定名字，不按失败次数堆新文件。
+  assert.equal(prepareAlternateBinary(bin), alt);
+  assert.deepEqual(fs.readdirSync(root).sort(), ['frpc', 'frpc-alt']);
+  assert.equal(prepareAlternateBinary(path.join(root, 'missing')), '', '没有已落盘字节就不造备用名');
+});
+
 test('下载 + 校验 + 解包 + 落盘：拿到可执行文件', async () => {
   const root = tempDir();
   const archive = makeTarGz([{ name: `frp_${FRP_VERSION}_linux_amd64/frpc`, content: 'FRESH-BIN' }]);
@@ -316,7 +338,7 @@ test('官方不通时自动换镜像：后面那条成功就落盘，且确实�
     }
     return { ok: true, status: 200, arrayBuffer: async () => archive };
   };
-  const r = await ensureFrpc({ platformId: 'linux-x64', env: noPath, cacheRoot: root, asset, fetchImpl });
+  const r = await ensureFrpc({ platformId: 'linux-x64', env: noPath, cacheRoot: root, asset, fetchImpl, registry: false });
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.equal(r.source, 'downloaded');
   assert.equal(fs.readFileSync(r.path, 'utf8'), 'MIRROR-BIN');
@@ -333,7 +355,7 @@ test('所有源都不通：原因列出每条源的底层真话，不是一句 f
     calls += 1;
     throw Object.assign(new Error('fetch failed'), { cause: new Error(`connect ENOTFOUND source-${calls}`) });
   };
-  const r = await ensureFrpc({ platformId: 'linux-x64', env: noPath, cacheRoot: root, asset, fetchImpl });
+  const r = await ensureFrpc({ platformId: 'linux-x64', env: noPath, cacheRoot: root, asset, fetchImpl, registry: false });
   assert.equal(r.ok, false);
   assert.equal(r.reason, 'download-failed');
   assert.equal(calls, baseUrlsOf().length, '每条源都要给一次机会');
@@ -348,7 +370,7 @@ test('所有镜像字节校验不符：每源均尝试，坏字节绝不落盘',
   const asset = { file: 'x.tar.gz', archive: 'tar.gz', bin: 'frpc', sha256: 'f'.repeat(64) };
   let calls = 0;
   const fetchImpl = async () => { calls += 1; return { ok: true, status: 200, arrayBuffer: async () => archive }; };
-  const r = await ensureFrpc({ platformId: 'linux-x64', env: noPath, cacheRoot: root, asset, fetchImpl });
+  const r = await ensureFrpc({ platformId: 'linux-x64', env: noPath, cacheRoot: root, asset, fetchImpl, registry: false });
   assert.equal(r.ok, false);
   assert.equal(r.reason, 'download-failed');
   assert.equal(calls, baseUrlsOf().length, '每源都必须独立校验');
@@ -561,6 +583,108 @@ test('变异：206 不按断点续写会被整包校验拒绝', async () => {
   assert.equal(result.code, 'checksum');
 });
 
+// 反馈 5821：硬上限与空闲时限是两回事，报错写错时长会把慢链路排查带偏。
+async function hardTimeoutResult(mutate) {
+  const { downloadAssetToFile } = loadDownloader(mutate);
+  const target = path.join(tempDir(), 'part');
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const timers = [];
+  const pending = downloadAssetToFile({
+    url: 'https://example.invalid/x', targetPath: target,
+    idleMs: 120_000, hardMs: 600_000,
+    setTimeoutImpl: (fn) => { timers.push(fn); return timers.length; },
+    clearTimeoutImpl: () => {},
+    fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(new Error('halt')), { once: true });
+    }),
+  });
+  assert.equal(timers.length, 2, '应当先挂空闲计时、再挂硬上限');
+  timers[1]();
+  return pending;
+}
+
+test('硬上限触发时报硬上限时长而不是空闲时长', async () => {
+  const result = await hardTimeoutResult();
+  assert.equal(result.ok, false);
+  assert.equal(result.timedOut, true);
+  assert.match(result.message, /600 秒/, '硬上限 600 秒就得写 600 秒');
+  assert.doesNotMatch(result.message, /120 秒/, '不能把空闲时限当成硬上限写出来');
+});
+
+test('变异：硬上限报错改回空闲时长必须转红', async () => {
+  const result = await hardTimeoutResult((source) => source.replace('hardMs / 1000', 'idleMs / 1000'));
+  assert.doesNotMatch(result.message, /600 秒/, '改回 idleMs 后不该再出现硬上限时长');
+});
+
+// ── 反馈 6012：下载链路优先 IPv4，宿主全局 DNS 顺序不动 ────────────────────
+
+test('下载连接选项：每条请求自带 IPv4 优先 lookup，全局 DNS 顺序不变', () => {
+  const dns = require('node:dns');
+  const { ipv4FirstLookup, requestOptionsFor } = require('../lib/shared/ipv4-first-fetch.cjs');
+  const orderBefore = dns.getDefaultResultOrder();
+  const options = requestOptionsFor(new URL('https://example.invalid/x.tar.gz'));
+  assert.equal(options.lookup, ipv4FirstLookup, '连接必须挂这条链路自己的 lookup');
+  assert.equal(options.autoSelectFamily, true, 'IPv4 连不上时仍由 Happy Eyeballs 试 IPv6');
+  assert.equal(dns.getDefaultResultOrder(), orderBefore, '不许改整个宿主的 DNS 顺序');
+});
+
+test('IPv4 优先 lookup：A 记录排最前，AAAA 留着兜底', async () => {
+  const { makeIpv4FirstLookup } = require('../lib/shared/ipv4-first-fetch.cjs');
+  const asked = [];
+  const fakeDns = {
+    lookup(hostname, options, callback) {
+      asked.push({ hostname, options });
+      callback(null, [
+        { address: '2001:db8::1', family: 6 },
+        { address: '203.0.113.9', family: 4 },
+      ]);
+    },
+  };
+  const lookup = makeIpv4FirstLookup(fakeDns);
+  const addresses = await new Promise((resolve, reject) => {
+    lookup('example.invalid', { all: true, family: 0 }, (error, list) => (error ? reject(error) : resolve(list)));
+  });
+  assert.deepEqual(addresses.map((item) => item.family), [4, 6], 'IPv4 先试，IPv6 仍留在候选里');
+  assert.equal(asked[0].options.all, true);
+});
+
+test('没注入 fetch 时下载走 IPv4 优先传输：跟随重定向、不退回全局 fetch', async () => {
+  const archive = makeTarGz([{ name: `frp_${FRP_VERSION}_linux_amd64/frpc`, content: 'IPV4-FIRST-BIN' }]);
+  const asset = { file: 'x.tar.gz', archive: 'tar.gz', bin: 'frpc', sha256: sha256(archive) };
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push(req.url);
+    if (requests.length === 1) {
+      res.writeHead(302, { location: '/blob' });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-length': archive.length });
+    res.end(archive);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const realFetch = globalThis.fetch;
+  let globalCalls = 0;
+  globalThis.fetch = async () => {
+    globalCalls += 1;
+    throw new Error('下载链路不该退回全局 fetch');
+  };
+  try {
+    const r = await ensureFrpc({
+      platformId: 'linux-x64', env: noPath, cacheRoot: tempDir(), asset,
+      baseUrl: `http://127.0.0.1:${port}`,
+    });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(r.source, 'downloaded');
+    assert.deepEqual(requests, ['/x.tar.gz', '/blob']);
+  } finally {
+    globalThis.fetch = realFetch;
+    await new Promise((resolve) => server.close(resolve));
+  }
+  assert.equal(globalCalls, 0, 'IPv4 优先传输必须在下载链路上生效');
+});
+
 // ── 反馈 3113：暂存跨 ensure 保留，慢链路下次接着续传 ──────────────────────
 async function crossEnsureResume({ ensure = ensureFrpc } = {}) {
   const root = tempDir();
@@ -606,13 +730,17 @@ async function crossEnsureResume({ ensure = ensureFrpc } = {}) {
 
 test('跨 ensure 续传：超时失败保留半截，下一次从断点接上', () => crossEnsureResume());
 
-function loadFrpcProvision(mutate = (source) => source) {
+function loadFrpcProvision(mutate = (source) => source, modules = {}) {
   const vm = require('node:vm');
   const { createRequire } = require('node:module');
   const file = path.join(__dirname, '../lib/frpc/provision.cjs');
+  const realRequire = createRequire(file);
   const module = { exports: {} };
   vm.runInNewContext(mutate(fs.readFileSync(file, 'utf8')), {
-    module, exports: module.exports, require: createRequire(file), process, Buffer, AbortController, setTimeout, clearTimeout,
+    module,
+    exports: module.exports,
+    require: (id) => (Object.prototype.hasOwnProperty.call(modules, id) ? modules[id] : realRequire(id)),
+    process, Buffer, AbortController, setTimeout, clearTimeout,
   });
   return module.exports;
 }
@@ -666,6 +794,100 @@ test('变异：资产身份不校验 sha256 时，资产变更的断言必须红
   await assert.rejects(assetChangeDropsPartial({ ensure: mutated.ensureFrpc }), assert.AssertionError);
 });
 
+// 反馈 5866：换入缓存被安全软件/索引占着是本地问题，换哪条镜像都一样，不能算「该源下载失败」。
+/** 让换入目录时 rename/cpSync 先失败指定次数（Infinity = 一直失败）；成功时走真实文件系统。 */
+function installFailsOnMove(failures) {
+  const state = { left: failures };
+  const failIfNeeded = () => {
+    if (state.left <= 0) return;
+    state.left -= 1;
+    throw Object.assign(new Error('EACCES: permission denied, rename'), { code: 'EACCES' });
+  };
+  const fakeFs = {
+    ...fs,
+    renameSync: (from, to) => { failIfNeeded(); fs.renameSync(from, to); },
+    cpSync: (from, to, options) => { failIfNeeded(); fs.cpSync(from, to, options); },
+  };
+  return { fakeFs, state };
+}
+
+function installFixture(content) {
+  const root = tempDir();
+  const archive = makeTarGz([{ name: 'frp/frpc', content }]);
+  const asset = { file: 'x.tar.gz', archive: 'tar.gz', bin: 'frpc', sha256: sha256(archive) };
+  const calls = { count: 0 };
+  const fetchImpl = async () => {
+    calls.count += 1;
+    return { ok: true, status: 200, arrayBuffer: async () => archive };
+  };
+  return { root, asset, calls, fetchImpl, staging: path.join(root, '.partial', FRP_VERSION, 'linux-x64') };
+}
+
+async function cacheInstallRetriesThenSucceeds() {
+  const { root, asset, calls, fetchImpl, staging } = installFixture('RETRY-INSTALL-FRPC');
+  const { fakeFs, state } = installFailsOnMove(2);
+  const mutated = loadFrpcProvision(undefined, { 'node:fs': fakeFs });
+  const r = await mutated.ensureFrpc({
+    platformId: 'linux-x64', env: noPath, cacheRoot: root, asset, fetchImpl, cacheRetryDelaysMs: [0, 0],
+  });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(state.left, 0, '前两次落盘失败后应当重试到成功');
+  assert.equal(calls.count, 1, '落盘重试期间不能换源再下一整包');
+  assert.equal(fs.readFileSync(r.path, 'utf8'), 'RETRY-INSTALL-FRPC');
+  assert.equal(fs.existsSync(staging), false, '装好后暂存目录应当已经换走');
+}
+
+test('换入缓存报 EACCES：短重试成功后照样装上，不换源也不重下', () => cacheInstallRetriesThenSucceeds());
+
+async function cacheInstallAlwaysFails({ ensure = ensureFrpc } = {}) {
+  const { root, asset, calls, fetchImpl, staging } = installFixture('KEEP-VERIFIED-FRPC');
+  const r = await ensure({
+    platformId: 'linux-x64', env: noPath, cacheRoot: root, asset, fetchImpl, cacheRetryDelaysMs: [0, 0],
+  });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'cache-busy');
+  assert.match(r.message, /frpc 缓存装不进去/);
+  assert.match(r.message, /EACCES/);
+  assert.match(r.message, /安全软件|索引/);
+  assert.doesNotMatch(r.message, /个源均失败/);
+  assert.equal(calls.count, 1, '落盘失败不能换源重下');
+  assert.equal(fs.readFileSync(path.join(staging, 'frpc'), 'utf8'), 'KEEP-VERIFIED-FRPC', '已校验的字节要留在暂存里');
+}
+
+test('换入缓存一直报 EACCES：报「缓存装不进去」的人话，不出现「N 个源均失败」也不重下', async () => {
+  const { fakeFs } = installFailsOnMove(Infinity);
+  const mutated = loadFrpcProvision(undefined, { 'node:fs': fakeFs });
+  await cacheInstallAlwaysFails({ ensure: mutated.ensureFrpc });
+});
+
+test('变异：把换入缓存失败并回下载失败，这条守卫必须红', async () => {
+  const { fakeFs } = installFailsOnMove(Infinity);
+  const mutated = loadFrpcProvision((source) => source.replace(
+    "return fail(error && error.code ? error.code : 'download-failed', error && error.message ? error.message : String(error));",
+    "return fail('download-failed', error && error.message ? error.message : String(error));",
+  ), { 'node:fs': fakeFs });
+  await assert.rejects(cacheInstallAlwaysFails({ ensure: mutated.ensureFrpc }), assert.AssertionError);
+});
+
+test('网络失败仍按原语义换源重下：落盘分类没有吞掉源回退', async () => {
+  const { root, asset, calls, fetchImpl } = installFixture('SOURCE-FALLBACK-FRPC');
+  const firstFetch = fetchImpl;
+  const r = await ensureFrpc({
+    platformId: 'linux-x64', env: noPath, cacheRoot: root, asset,
+    fetchImpl: async (url, init) => {
+      if (calls.count === 0) {
+        calls.count += 1;
+        throw Object.assign(new Error('fetch failed'), { cause: new Error('connect ENOTFOUND') });
+      }
+      return firstFetch(url, init);
+    },
+  });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.source, 'downloaded');
+  assert.equal(calls.count, 2, '首源网络失败要换第二条源重下');
+  assert.equal(fs.readFileSync(r.path, 'utf8'), 'SOURCE-FALLBACK-FRPC');
+});
+
 test('版本变了：旧版本半截不被本次使用，成功后被清掉', async () => {
   const root = tempDir();
   const archive = makeTarGz([{ name: 'frp/frpc', content: 'VERSIONED-FRPC' }]);
@@ -711,4 +933,43 @@ test('下载进度回传：已下载与总字节都来自本次响应', async ()
   });
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.deepEqual(seen.at(-1), { downloadedBytes: archive.length, totalBytes: archive.length });
+});
+
+// 2026-12-20：平台包没装上时先从 npm 镜像取同名包，国内默认路径不碰 GitHub。
+test('平台包缺失：先从 npm 镜像取，取到就不再走 GitHub', async () => {
+  const root = tempDir();
+  const content = 'REGISTRY-FRPC';
+  const archive = makeTarGz([{ name: 'package/frpc', content }]);
+  const asset = { file: 'x.tar.gz', archive: 'tar.gz', bin: 'frpc', sha256: 'a'.repeat(64), binSha256: sha256(Buffer.from(content)) };
+  const calls = [];
+  const r = await ensureFrpc({
+    platformId: 'linux-x64', env: noPath, cacheRoot: root, asset, registry: true,
+    fetchImpl: async (url) => { calls.push(url); return { ok: true, status: 200, arrayBuffer: async () => archive }; },
+  });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.source, 'registry');
+  assert.equal(fs.readFileSync(r.path, 'utf8'), content);
+  assert.equal(calls.length, 1, '取到就不该再试 GitHub');
+  assert.match(calls[0], /^https:\/\/registry\.npmmirror\.com\/dsh-mobile-frpc-linux-x64\//);
+});
+
+test('npm 镜像包字节不对：当没有，继续走 GitHub 源', async () => {
+  const root = tempDir();
+  const bad = makeTarGz([{ name: 'package/frpc', content: 'WRONG' }]);
+  const good = makeTarGz([{ name: 'frp/frpc', content: 'GOOD' }]);
+  const asset = { file: 'x.tar.gz', archive: 'tar.gz', bin: 'frpc', sha256: sha256(good), binSha256: sha256(Buffer.from('GOOD')) };
+  const calls = [];
+  const r = await ensureFrpc({
+    platformId: 'linux-x64', env: noPath, cacheRoot: root, asset, registry: true,
+    fetchImpl: async (url) => {
+      calls.push(url);
+      return url.includes('registry.npmmirror.com')
+        ? { ok: true, status: 200, arrayBuffer: async () => bad }
+        : { ok: true, status: 200, arrayBuffer: async () => good };
+    },
+  });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.source, 'downloaded');
+  assert.equal(calls[0].includes('registry.npmmirror.com'), true, '先试镜像');
+  assert.equal(fs.readFileSync(r.path, 'utf8'), 'GOOD');
 });

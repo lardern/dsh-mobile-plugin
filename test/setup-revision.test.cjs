@@ -1,3 +1,7 @@
+// 本次改动：反馈 7349 —— 付款页「放弃购买」停掉自愈下单并清云侧临时资源；自愈下单断言按需求变更加放弃例外并留理由。
+// 本次改动：反馈 7267:21847 —— 钉住权限检查通知点名 RAM 未开通并合并展示所有未开通服务，以及 OSS 文案与建临时空桶再删的真实行为一致。
+// 本次改动：反馈 5820 —— 付款超时文案改为指向账单页并明说重试会重新下单，旧断言随之换成新文案。
+// 本次改动：CLI 预取改成纯 Node 解包，补 store / deflate 两种 zip 的回归，钉住不再依赖系统 tar。
 // 本次改动：CLI 与镜像预取失败都只通知不落部署 notice；换正式名短重试并给人话；守卫补对应断言。
 // 2026-12-15：一键搭建网络审计修订的回归守卫。
 // 钉住：状态损坏不静默重来、心跳过期立刻自愈、reset 代次、安全组与交换机同 VPC、
@@ -6,6 +10,8 @@
 // 2026-12-18：CLI 预取的暂存名保留可执行扩展名（Windows 上 `.tmp` 结尾 spawn 会 EPERM）。
 // 2026-12-19：付款超时文案断言跟 12-18 的「保留订单、重进先核实」改动对齐。
 // 2026-12-19：请求体语法错直接 400，不把 PowerShell 掉引号的空 action 误当续跑。
+// 2026-12-21：暂存清理不再上抛（Windows EPERM 占用），并断言旧暂存会被回收；对应旧断言改成 helper。
+// 2026-12-21：CDT 未开通只提醒、不再锁下一步；补纯函数边界与变异证明。
 'use strict';
 
 const test = require('node:test');
@@ -13,6 +19,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { EventEmitter } = require('node:events');
 const Module = require('node:module');
 
@@ -108,13 +115,15 @@ test('交换机只在规格状态与 cloud_essd 都有货时才可选', async ()
   assert.equal(pickVSwitchId(switches, zone('Available', 'cloud_essd', false)), 'vsw-a', '老接口缺可用区状态时按磁盘能力判');
 });
 
-test('付款超时文案区分已付款和未付款，不再一律叫重新下单', () => {
+test('付款超时文案指向账单页付款，并明确重试会重新下单', () => {
   const source = read('lib', 'agent', 'setup-deploy.js');
-  // 2026-12-18 需求变更：付款超时保留订单与实例 ID，重进实例步骤先向云端核实再决定重新下单。
-  // 文案随之收成一句，已付款指付款页的「我已付款，重新检查」，未付款重试会先核实订单。
-  assert.match(source, /已停止自动检测；已付款请点『我已付款，重新检查』/);
+  // 2026-12-20 需求变更（反馈 5820）：旧文案说重试「先核实订单」，实际重试会重新下单再等 30 分钟，
+  // 盯流程的 AI 照它重试白等；改为先去账单页付款，没付款别点重试，付完点「我已付款，重新检查」。
+  assert.match(source, /已停止自动检测。请到阿里云账单页付款/);
+  assert.match(source, /没付款不要点重试，重试会重新下单/, '必须写明重试会重新下单，不能只说核实');
+  assert.match(source, /付完点『我已付款，重新检查』/);
   assert.doesNotMatch(source, /点页面『重试这一步』继续/);
-  assert.match(source, /未付款可以重试，重试时会先核实这笔订单/);
+  assert.doesNotMatch(source, /未付款可以重试，重试时会先核实这笔订单/, '旧文案不许回来');
   assert.match(source, /--VpcId/, '建安全组显式指定 VPC');
   assert.match(source, /DescribeSecurityGroupAttribute/, '旧组 VPC 不一致时核验并重建');
 });
@@ -140,7 +149,9 @@ test('页面序号只回退、授权进度可轮询且地域不可用拦截', ()
   assert.match(page, /awaiting-auth/, '页面认等待授权态并据此轮询');
   assert.match(page, /state\.step === 4 && oauth\?\.status !== 'done'/, '授权未完成时底部「下一步」隐藏，不放行也不误导');
   assert.match(page, /runPermissionCheck/, '进权限检查页自动跑七项');
-  assert.match(page, /permissionsOk/, '七项全绿才允许进下一步');
+  // 2026-12-21 需求变更：CDT 未开通 / 未升级只提醒，不再锁「下一步」；其余项仍要全绿。
+  assert.match(page, /const permissionsOk = permissionChecksPass\(permChecks\)/, 'CDT 之外的权限全绿才允许进下一步');
+  assert.match(page, /const cdtStillPending = cdtPending\(permChecks\)/, 'CDT 未通过要单独保留提醒');
   assert.match(page, /goBackTo\(4\)/, '权限失效时回主账号授权页');
   assert.match(page, /oauthStarted/, '恢复 GET 与「开始授权」竞态有标记防护');
   assert.match(page, /setup-balance/, '余额仍在付款步检查');
@@ -155,6 +166,23 @@ test('页面序号只回退、授权进度可轮询且地域不可用拦截', ()
   assert.doesNotMatch(page, /\$\{deployState\.error \|\| deployState\.notice\}/);
   assert.doesNotMatch(page, /patch\(\{ \.\.\.reply\.state/);
   assert.match(page, /const POSITIVE_NOTICES = \[/);
+});
+
+test('抢占式余额不足只在第 7 步提示，硬门槛由服务端预检判定', () => {
+  const page = read('React', 'src', 'components', 'AISetupPage.tsx');
+  // 需求变更（2026-12-25）：按量档整体改为抢占式，页面不再出现「按量付费」档位名，付款门禁逻辑本身不变。
+  // 页面不再拿余额数字决定能不能翻页：查到具体数字就放行，够不够由预检说了算，避免两处口径。
+  assert.match(page, /const paymentReady = state\.billing === 'payg'\s*\n\s*\? \(balanceChecked && \(balance !== null \|\| balanceCode === 'network'\)\)/,
+    '抢占式不再按余额数字硬拦，只保留查询失败时的处理分支');
+  assert.doesNotMatch(page, /<span className="block font-medium">按量付费<\/span>/, '档位名已换为抢占式');
+  assert.match(page, /const ready = state\.billing === 'five-years'[\s\S]{0,240}?: \(balanceChecked && \(balance !== null \|\| balanceCode === 'network'\)\)/,
+    '自动进第 8 步同样不再看余额数字');
+  assert.doesNotMatch(page, /balance !== null \? balance >= 100 : balanceCode === 'network'/, '旧的硬拦判据不许回来');
+  assert.doesNotMatch(page, /'余额不足'/, '按钮不再拿余额不足当禁用理由');
+  // 提示必须留着：余额不足时仍要说清预检会拦、不会建资源，并给充值入口。
+  assert.match(page, /balance < 100 \?/);
+  assert.match(page, /余额不足时自动配置的预检会直接拦下，不会创建任何资源/);
+  assert.match(page, /去阿里云充值/);
 });
 
 test('第二步复用会话只认本轮新建，状态文件残留的旧 id 必须真的建新会话', () => {
@@ -226,11 +254,19 @@ test('AI 教程要求收尾总结、失败也回反馈并提醒回 App 扫码', 
   assert.match(guide, /收尾：总结 → 反馈 → 停/);
   assert.match(guide, /修不好、卡住、需要用户去控制台处理/);
   // 2026-12-17 需求变更：线路靠心跳自动下发、完成页没有二维码，旧教程「提醒回 App 重新扫码
-  // 绑定」会误导用户做一次不需要的操作。改成明确禁止，故断言从「提醒扫码」改为「不要让用户扫码」。
-  assert.match(guide, /不要让用户重新扫码绑定/);
+  // 绑定」会误导已配对用户做一次不需要的操作，故断言从「提醒扫码」改为「不要让用户扫码」。
+  // 2026-12-25 需求变更：首次配对手机没有心跳通道，必须等隧道就绪后扫面板最新码；故补上
+  // 「仅未配对手机才重新扫」的区分，旧「一律不要让用户重新扫码绑定」断言随之收窄。
+  assert.match(guide, /已经配对过的手机.*不要让用户重新扫码绑定/);
+  assert.match(guide, /第一次配对.*重新扫.*扫面板最新一批二维码/);
   assert.doesNotMatch(guide, /并提醒他回手机 App 重新扫码绑定/);
   assert.match(guide, /OperationDenied\.InconsistentNetwork/);
   assert.match(guide, /AuthorizeSecurityGroup/);
+  const page = read('React', 'src', 'components', 'AISetupPage.tsx');
+  const doneStart = page.indexOf('<p className="font-medium">全部配置完成</p>');
+  const done = page.slice(doneStart, page.indexOf('?welcome=1', doneStart));
+  assert.match(done, /已经配过对的手机.*不用重新扫码/, '已配对手机仍旧不重扫');
+  assert.match(done, /第一次配对的手机.*重新扫.*最新二维码/, '未配对手机要提示扫最新码');
 });
 
 test('会话失效时 duplicate 不再被当成已送达，会手动补投一次叫醒 AI', () => {
@@ -253,8 +289,9 @@ test('喂给 AI 的措辞：反馈成功失败都发、付款超时指的是付�
   const notify = read('lib', 'agent', 'setup-notify.js');
   assert.match(notify, /流程结束（跑通、修好、没修好、卡住都一样）都要用 dsh_feedback/);
   const deploy = read('lib', 'agent', 'setup-deploy.js');
-  // 2026-12-18 需求变更：付款超时文案收成一句，按钮仍指向付款页的「我已付款，重新检查」。
-  assert.match(deploy, /已停止自动检测；已付款请点『我已付款，重新检查』/);
+  // 2026-12-20 需求变更（反馈 5820）：超时先指向阿里云账单页，并说清没付款点重试会重新下单。
+  assert.match(deploy, /已停止自动检测。请到阿里云账单页付款/);
+  assert.match(deploy, /重试会重新下单/);
   // 2026-12-17 需求变更：11 张 RAM 子账号截图整段删除，授权改为浏览器主账号登录。
   assert.match(page, /主账号在浏览器里登录授权/, '授权引导要说清是主账号浏览器登录');
   assert.doesNotMatch(page, /勾选六个策略/);
@@ -273,6 +310,38 @@ test('权限自检失败按项给控制台入口，处理完能原地重查', ()
   assert.match(guide, /CreateDefaultVpc/, '教程说明没有 VPC 时自动创建');
   assert.match(guide, /可原地重新检查/, '教程说明权限失败可原地重查');
   assert.match(guide, /2=登录\/注册.*3=实名与关联.*4=主账号授权.*5=权限检查/, '教程 step 映射同步新步骤');
+});
+
+test('权限检查通知合并点名 RAM/OSS/CDT 未开通，OSS 文案如实说建临时空桶再删', () => {
+  const page = read('React', 'src', 'components', 'AISetupPage.tsx');
+  const notifyIdx = page.indexOf('const runPermissionCheck');
+  assert.ok(notifyIdx > 0, '权限检查通知链还在');
+  const chain = page.slice(notifyIdx, page.indexOf('void notifyFailure(`权限检查页没通过', notifyIdx));
+  // 账号侧服务未开通（account-inactive，含 RAM Inactive）与 OSS/CDT 未开通一起合并点名。
+  assert.match(chain, /const disabled = checks\.filter/, '未开通服务要从全量 checks 里合并，不只 blocking');
+  assert.match(chain, /check\.code === 'oss-disabled' \|\| check\.code === 'account-inactive' \|\| check\.code === 'cdt-disabled'/,
+    'OSS / RAM / CDT 未开通分类都要进合并分支');
+  assert.match(chain, /disabled\.map\(\(check\) => check\.label\)\.join\('、'\)/, '多个未开通服务要一起点名');
+  assert.match(chain, /: disabled\.length/, '未开通服务优先于 CLI 缺装与缺权限，不再落网络兜底');
+  assert.doesNotMatch(chain, /OSS 服务还没开通/, '不许只点名 OSS');
+  const guides = page.slice(page.indexOf('const PERMISSION_GUIDES'), page.indexOf('const DEPLOY_STEPS'));
+  const ramGuide = guides.slice(guides.indexOf('  ram: {'), guides.indexOf('  bss: {'));
+  const cdtGuide = guides.slice(guides.indexOf('  cdt: {'), guides.indexOf('  oss: {'));
+  const ossGuide = guides.slice(guides.indexOf('  oss: {'), guides.indexOf('  ram: {'));
+  assert.match(ramGuide, /先到 RAM 控制台开通服务/, 'RAM 指引要先引导开通服务，不能一律换主账号');
+  // 2026-12-25 需求变更：阿里云新版控制台下线了 CDT「升级状态」列与「一键升级」，改走
+  // 升级总览→升级为CDT→弹窗 5 项确定；OSS「立即开通」后还要确认 ¥0.00 订单。按「需求本身
+  // 变了」改钉新路径，并明确账号级开通需主账号本人操作；配图暂不换，旧图名断言照旧保留。
+  assert.match(cdtGuide, /CDT 是账号级开通，要主账号本人/, 'CDT 写清账号级开通需主账号本人');
+  assert.match(cdtGuide, /升级总览.*未升级至CDT产品.*升级为CDT/, 'CDT 引导按新版控制台路径');
+  assert.match(cdtGuide, /5 项默认全选.*确定/, 'CDT 写清弹窗 5 项全选后确定');
+  assert.doesNotMatch(cdtGuide, /一键升级/, '不许再让用户找已下线的「一键升级」');
+  assert.match(ossGuide, /OSS 也是账号级开通，要主账号本人/, 'OSS 写清账号级开通需主账号本人');
+  assert.match(ossGuide, /立即开通/, 'OSS 仍保留「立即开通」入口');
+  assert.match(ossGuide, /¥0\.00.*立即购买/, 'OSS 写清 0 元订单要再点立即购买');
+  assert.match(ossGuide, /我已开通，重新检查/, 'OSS 刚开通状态未刷新时原地复查');
+  assert.match(ossGuide, /检查时会临时建一个空桶再删掉，不存文件、不产生费用/, 'OSS 文案要与建桶再删的真实行为一致');
+  assert.doesNotMatch(ossGuide, /不会建 Bucket/, '不许再声称不建桶');
 });
 
 test('盯流程首句要求 AI 接手即主动读状态报进度，不再空等结束', () => {
@@ -356,7 +425,8 @@ test('设备接入失败通知脱敏、frpc 端口不越界、Linux CLI 指引�
 
 test('CLI 与镜像并行预取、状态写入串行不互相覆盖', () => {
   const prepare = read('lib', 'agent', 'setup-prepare.js');
-  assert.match(prepare, /Promise\.all\(\[ensureCli\(\), ensureImage\(\)\]\)/, '并行预取');
+  // 2026-12-20 需求变更（用户要求尽量少让 AI 掺和）：frps 也提前备好，三件一起并行预取。
+  assert.match(prepare, /Promise\.all\(\[ensureCli\(\), ensureImage\(\), ensureFrps\(\)\]\)/, '并行预取');
   assert.match(prepare, /function patchSerial/, '状态写入串行');
   assert.match(prepare, /await writeChain/, '返回前等写入落盘');
 });
@@ -373,13 +443,110 @@ test('CLI 暂存名保留可执行扩展名，Windows 语义下不以 .tmp 收�
   assert.doesNotMatch(posixStaging, /\.tmp$/, '其他平台也不再用 .tmp 收尾');
 });
 
+/** 最小可解析 zip：一个文件条目，method 0（store）或 8（deflate）。 */
+function zipWithEntry(name, content, method) {
+  const zlib = require('node:zlib');
+  const data = Buffer.from(content);
+  const payload = method === 8 ? zlib.deflateRawSync(data) : data;
+  const nameBytes = Buffer.from(name, 'utf8');
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(method, 8);
+  local.writeUInt32LE(payload.length, 18);
+  local.writeUInt32LE(data.length, 22);
+  local.writeUInt16LE(nameBytes.length, 26);
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE(20, 4);
+  central.writeUInt16LE(20, 6);
+  central.writeUInt16LE(method, 10);
+  central.writeUInt32LE(payload.length, 20);
+  central.writeUInt32LE(data.length, 24);
+  central.writeUInt16LE(nameBytes.length, 28);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(central.length + nameBytes.length, 12);
+  eocd.writeUInt32LE(local.length + nameBytes.length + payload.length, 16);
+  return Buffer.concat([local, nameBytes, payload, central, nameBytes, eocd]);
+}
+
+test('CLI 解包走纯 Node：store 与 deflate 的 zip 都能取出可执行文件，不再调系统 tar', async () => {
+  const { extractCli } = await import('../lib/agent/setup-prepare.js');
+  for (const [label, method] of [['store', 0], ['deflate', 8]]) {
+    const expected = `#!/bin/sh\necho ${label}\n`;
+    const zip = zipWithEntry('aliyun-cli/bin/aliyun', expected, method);
+    assert.equal(extractCli(zip, 'zip').toString('utf8'), expected, `${label} 压缩方式的 zip 要能解出 aliyun`);
+  }
+  const prepare = read('lib', 'agent', 'setup-prepare.js');
+  assert.match(prepare, /const \{ extractEntry \} = require\('\.\.\/frpc\/provision\.cjs'\)/, '复用 frpc 已有的纯 Node 解包，不另写一份');
+  assert.doesNotMatch(prepare, /execFile\('tar'/, '解包不许再靠系统 tar');
+  assert.doesNotMatch(prepare, /function findBinary/, '找到可执行文件也由解包一步完成');
+});
+
 test('预取用暂存名验跑再换成正式名，失败路径清掉暂存文件', () => {
   const prepare = read('lib', 'agent', 'setup-prepare.js');
   assert.match(prepare, /const staging = stagingCliPath\(target\)/, '暂存名由同一个 helper 生成');
   assert.match(prepare, /await cliWorks\(staging\)/, '要验的就是随后换到正式位置的那份');
   assert.match(prepare, /await renameIntoPlace\(staging, target\)/, '验过才换成正式名');
   assert.ok(prepare.indexOf('await cliWorks(staging)') < prepare.indexOf('await renameIntoPlace(staging, target)'), '先验跑再换名，顺序不能反');
-  assert.match(prepare, /finally \{\n\s*\/\/[^\n]*\n\s*fs\.rmSync\(staging, \{ force: true \}\)/, '失败或抛错都在 finally 里清暂存');
+  assert.match(prepare, /finally \{\n\s*\/\/[^\n]*\n\s*removeStagingQuietly\(staging\)/, '失败或抛错都在 finally 里清暂存');
+  assert.doesNotMatch(prepare, /fs\.rmSync\(staging, \{ force: true \}\)/, '清理暂存只走容错的 helper，不再裸删');
+});
+
+test('暂存清理抛 EPERM 不算失败，不盖掉人话也不让进程带异常退出', async () => {
+  const mod = await import('../lib/agent/setup-prepare.js');
+  assert.equal(typeof mod.removeStagingQuietly, 'function', '容错清理要能单独验证');
+  const original = fs.rmSync;
+  fs.rmSync = () => {
+    const error = new Error('EPERM: operation not permitted, unlink');
+    error.code = 'EPERM';
+    throw error;
+  };
+  try {
+    assert.doesNotThrow(() => mod.removeStagingQuietly(path.join(HOME, 'tools', 'aliyun', 'aliyun.exe')), '删不掉暂存不上抛');
+    // 回收旧暂存时同样可能被占用，也必须静默。
+    const dir = fs.mkdtempSync(path.join(HOME, 'reclaim-throw-'));
+    const target = path.join(dir, 'aliyun');
+    const stale = path.join(dir, '.aliyun-staging-999999');
+    fs.writeFileSync(stale, 'old');
+    const old = new Date(Date.now() - 60 * 60_000);
+    fs.utimesSync(stale, old, old);
+    assert.doesNotThrow(() => mod.reclaimStaleStaging(target), '回收失败同样不上抛');
+  } finally {
+    fs.rmSync = original;
+  }
+  // 换名失败抛的是带人话的 Error，finally 里的清理不能再抛出第二个错误把它盖掉。
+  const prepare = read('lib', 'agent', 'setup-prepare.js');
+  assert.match(prepare, /function removeStagingQuietly\(file\) \{\n\s*try \{\n\s*fs\.rmSync/, '清理自身包住异常');
+  assert.match(prepare, /catch \{ \/\* 删不掉的残片留给下次预取回收 \*\/ \}/, '异常只吞掉，不再上抛');
+});
+
+test('下次预取回收上次留下的旧暂存，只认同前缀与过期残留', async () => {
+  const { reclaimStaleStaging, stagingCliPath } = await import('../lib/agent/setup-prepare.js');
+  const dir = fs.mkdtempSync(path.join(HOME, 'reclaim-'));
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const target = path.join(dir, `aliyun${ext}`);
+  const stale = path.join(dir, `.aliyun-staging-999999${ext}`);
+  fs.writeFileSync(stale, 'old');
+  const old = new Date(Date.now() - 60 * 60_000);
+  fs.utimesSync(stale, old, old);
+  const fresh = path.join(dir, `.aliyun-staging-888888${ext}`);
+  fs.writeFileSync(fresh, 'fresh');
+  const unrelated = path.join(dir, 'notes.txt');
+  fs.writeFileSync(unrelated, 'x');
+  const own = stagingCliPath(target);
+  fs.writeFileSync(own, 'own');
+  fs.utimesSync(own, old, old);
+  reclaimStaleStaging(target);
+  assert.equal(fs.existsSync(stale), false, '过期暂存要回收');
+  assert.equal(fs.existsSync(fresh), true, '可能还在写的新暂存不动');
+  assert.equal(fs.existsSync(unrelated), true, '不碰无关文件');
+  assert.equal(fs.existsSync(own), true, '不删本进程自己的暂存');
+  const prepare = read('lib', 'agent', 'setup-prepare.js');
+  assert.match(prepare, /reclaimStaleStaging\(preparedCliPath\(\)\)/, '下次预取开头就顺手回收');
 });
 
 test('CLI 预取失败只通知不占部署 notice，换正式名短重试并给人话', () => {
@@ -417,7 +584,7 @@ test('授权页终端保留预取与授权记录，付款确认和完成页回�
   const oauth = read('lib', 'agent', 'aliyun-oauth.js');
   // 预取日志：从下载到安装、镜像校验都要留痕，授权页才有「之前跑过什么」可看。
   assert.match(prepare, /logs: Array\.isArray\(saved\.logs\)/, '预取状态要带日志数组');
-  assert.match(prepare, /开始下载系统镜像/, '要记开始下载');
+  assert.match(prepare, /系统镜像开始下载/, '要记开始下载');
   assert.match(prepare, /下载完毕，正在解压/, '要记下载完毕');
   assert.match(prepare, /阿里云 CLI 安装完毕/, '要记安装完毕');
   assert.match(prepare, /系统镜像校验通过/, '要记镜像校验通过');
@@ -459,7 +626,11 @@ test('权限自检加 CDT 公网流量开通，CDT 与 OSS 的开通示意图随
   }
   const guide = read('config', 'agent-presets', 'standard', 'skills', 'dsh-mobile-kb', 'references', 'aliyun-cn-1g-frp-guide.md');
   assert.match(guide, /七个产品的只读权限自检/, '教程同步七项权限');
-  assert.match(guide, /CDT 控制台.*一键升级/, '教程写清 CDT 升级入口');
+  // 2026-12-25 需求变更：旧断言钉着已下线的「升级状态」列与「一键升级」。新版控制台改走
+  // 升级总览→升级为CDT→弹窗 5 项确定；配图暂不改，只更新文案断言，故图片名断言原样保留。
+  assert.match(guide, /升级总览.*未升级至CDT产品.*升级为CDT/, '教程写清 CDT 新版升级入口');
+  assert.match(guide, /账号级服务开通.*主账号本人操作/, '教程写清账号级开通需主账号本人');
+  assert.doesNotMatch(guide, /升级状态.*一键升级/, '教程不许再写已下线的旧路径');
 });
 
 test('盯流程通知发不出去时自动重建一次会话再补发', () => {
@@ -557,15 +728,39 @@ test('前端下单前先清陈旧 done：部署说完成但本轮无产物就 re
 test('付款页部署停在 idle 但实例没建时自动续推下单，不让日志停住订单空着', () => {
   const page = read('React', 'src', 'components', 'AISetupPage.tsx');
   assert.ok(page.includes('lastAutoOrderKick'), '要有自愈防抖标记');
-  // 轮询拿到状态后的自愈判据：包年包月 + idle + instance 未 done + 无 error/notice + 不在下单中。
+  // 需求变更（7349）：用户主动点「放弃购买」后不再自愈下单，故判据多两条放弃标记；其余自愈条件不动。
   const idx = page.indexOf('// 自愈：付款页包年包月');
-  const seg = page.slice(idx, idx + 600);
+  const seg = page.slice(idx, idx + 800);
   assert.match(seg, /state\.step === 7 && state\.billing === 'five-years' && status === 'idle'/, '付款页包年包月且 idle');
   assert.match(seg, /s\.id === 'instance' && s\.status === 'done'/, '实例还没建才续推');
   assert.match(seg, /!reply\.state\.error && !reply\.state\.notice/, '无报错才续推');
   assert.match(seg, /!orderRequested\.current/, '不在下单进行中');
+  assert.match(seg, /!abandonedRef\.current && !reply\.state\.abandoned/, '放弃购买后不自愈下单');
   assert.match(seg, /Date\.now\(\) - lastAutoOrderKick\.current > 10_000/, '10 秒防抖');
-  assert.match(seg, /void startOrder\(\)/, '续推下单');
+  assert.match(seg, /void startOrder\(true\)/, '续推下单（自动入口）');
+});
+
+test('付款页放弃购买：入口停自动下单、后端取消未付订单并清本轮临时资源，页面给重新下单', () => {
+  const page = read('React', 'src', 'components', 'AISetupPage.tsx');
+  assert.match(page, /action: 'abandon'/, '放弃购买要打后端专用口');
+  assert.match(page, /abandonedRef\.current = true\s*\n\s*setAbandoned\(true\)/, '点了先本地停手，别等请求回来再自动下单');
+  assert.match(page, /onClick=\{retryOrder\} disabled=\{orderRunning\}>重新下单</, '放弃后可用重新下单恢复');
+  const startOrder = page.slice(page.indexOf('const startOrder'), page.indexOf('const retryOrder'));
+  assert.match(startOrder, /explicit: !auto/, '用户主动下单才允许解除放弃标记');
+  const source = read('lib', 'agent', 'setup-deploy.js');
+  const abandon = source.slice(source.indexOf('async function abandonSetup'), source.indexOf('async function runNext'));
+  assert.match(abandon, /stopPaymentWatch\(\)/, '先停付款检测');
+  assert.match(abandon, /bssopenapi', 'CancelOrder'/, '取消未支付订单');
+  assert.match(abandon, /ecs', 'DeleteImages'/, '删除本轮导入镜像');
+  assert.match(abandon, /cleanupImageBucket\(\)/, '清理临时 OSS 桶与分片');
+  assert.match(abandon, /ecs', 'DeleteKeyPairs'/, '删除本轮密钥对');
+  assert.match(abandon, /ecs', 'DeleteSecurityGroup'/, '删除本轮安全组');
+  assert.match(abandon, /patch\(reset, \{ abandoned: true, notice \}\)/, '清本机状态并打放弃标记');
+  const drive = source.slice(source.indexOf('async function driveToOrder'), source.indexOf('async function resumeAfterPayment'));
+  assert.match(drive, /if \(!explicit\) return \{ \.\.\.start, notice: '已放弃购买/, '自动下单被放弃标记挡住');
+  assert.match(drive, /delete setup\.abandoned/, '用户点重新下单才解除标记');
+  const mutated = abandon.replace("'CancelOrder'", "'NoSuchOrder'");
+  assert.doesNotMatch(mutated, /bssopenapi', 'CancelOrder'/, '变异证明：取消订单被换掉时守卫转红');
 });
 
 test('主账号授权的版本门槛与 RAM 应用前置：准备口与授权口同一门槛，文档无旧截图残留', () => {
@@ -717,6 +912,62 @@ test('部署口：协议 v2 已解开的 req.body 对象照旧生效，不再读
   assert.equal(sent[0].payload.ok, true);
   assert.equal(sent[0].payload.state.status, 'idle');
   assert.ok(sent[0].payload.state.generation > 7, 'req.body 的 reset 必须真生效');
+});
+
+test('部署口：放弃购买清本机状态并打标记，非显式自动下单不再重建订单', async () => {
+  // 这里不预置 awaiting-payment：注册路由会起付款定时器去查云端，测试环境没有 aliyun CLI。
+  writeDeploy({ status: 'idle', generation: 7 });
+  fs.writeFileSync(path.join(HOME, 'mobile-setup-state.json'), JSON.stringify({ step: 7, billing: 'five-years' }));
+  const { handler, sent } = mountDeployForRoute(loadDeployForRoute());
+
+  await handler({ method: 'POST', body: { action: 'abandon' } }, routeResponse());
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].status, 200);
+  assert.equal(sent[0].payload.ok, true);
+  assert.equal(sent[0].payload.state.abandoned, true, '放弃标记要落盘，刷新后也不会自动下单');
+  assert.match(sent[0].payload.state.notice, /已放弃购买/, '给用户一句明确结果');
+  assert.equal(sent[0].payload.state.status, 'idle');
+  assert.ok(sent[0].payload.state.generation > 7, '代次抬高，挡住在飞的下单回调');
+
+  await handler({ method: 'POST', body: { action: 'order' } }, routeResponse());
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].status, 200);
+  assert.match(sent[1].payload.state.notice, /已放弃购买，自动下单已停止/, '自动 order 不能再下单');
+});
+
+test('CDT 未开通只提醒、不挡下一步；其他权限项未通过仍拦住', async () => {
+  const gatePath = path.join(ROOT, 'React', 'src', 'lib', 'setup-permissions.ts');
+  const gate = await import(pathToFileURL(gatePath).href);
+  const ok = (id) => ({ id, label: id, ok: true, detail: '' });
+  const fail = (id, code) => ({ id, label: id, ok: false, code, detail: '' });
+
+  assert.equal(gate.permissionChecksPass([ok('ecs'), ok('vpc')]), true, '全绿放行');
+  assert.equal(gate.permissionChecksPass([ok('ecs'), fail('cdt', 'cdt-disabled')]), true,
+    '只有 CDT 没通过时下一步必须可点');
+  assert.equal(gate.cdtPending([ok('ecs'), fail('cdt', 'cdt-disabled')]), true,
+    'CDT 没通过仍要在页面上留提醒');
+  assert.equal(gate.permissionChecksPass([ok('cdt'), fail('oss', 'oss-disabled')]), false,
+    'OSS 没通过仍要拦');
+  assert.equal(gate.permissionChecksPass([fail('cdt', 'cdt-disabled'), fail('ecs', 'denied')]), false,
+    'CDT 之外任何一项没通过都不能放行');
+  assert.equal(gate.permissionChecksPass([]), false, '还没拿到检查结果时不能放行');
+
+  // 变异证明：把门槛退回旧的 `every(check.ok)`，CDT-only 那条立刻红。
+  const source = fs.readFileSync(gatePath, 'utf8');
+  const oldGate = source
+    .replace("const blocking = checks.filter((check) => check.code !== 'cdt-disabled');", 'const blocking = checks;');
+  assert.notEqual(oldGate, source, '变异必须真的改到判据');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cdt-gate-'));
+  try {
+    const mutated = path.join(tempDir, 'setup-permissions.ts');
+    fs.writeFileSync(mutated, oldGate);
+    const old = await import(pathToFileURL(mutated).href);
+    assert.equal(old.permissionChecksPass([ok('ecs'), fail('cdt', 'cdt-disabled')]), false,
+      '退回旧行为后 CDT-only 必须重新拦住');
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
 });
 
 test.after(() => {

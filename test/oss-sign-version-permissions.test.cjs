@@ -1,3 +1,8 @@
+// 2026-12-26：AccessKey 失效与签名错归 denied 且不按网络类重试，普通 ENOENT / 网络抖动不误伤。
+// 2026-12-23：OAuth 凭证失效信号归 denied 不按网络类重试，网络抖动仍归 network。
+// 2026-12-23：ECS DescribeRegions 显式带资源地域；profile 缺地域的 endpoint 错归重新授权类而非网络类。
+// 2026-12-21：余额查询固定计费地域 cn-hangzhou，不跟 profile 默认的资源地域走。
+// 2026-12-20：需求变更（用户要求付款前就能探出 OSS 未开通）：OSS 改写侧探测，建临时空桶再删。
 // 2026-12-20：RAM ListUsers 回 Inactive 单独分类且不重试，OSS UserDisable 也钉一条。
 // 2026-12-19：权限自检的网络类失败不再产出 cdt-disabled，三条一批跑，网络失败重试一次。
 // 2026-12-17：权限自检的 OSS ls 必须显式 V4 签名，新账号禁 V1 时不再 403「V1 signature is forbidden」。
@@ -58,22 +63,25 @@ function callsOf(exec, id) {
   return exec.calls.filter((args) => checkId(args) === id).length;
 }
 
-test('权限自检七条 check 齐全，OSS check 带 V4 签名', async () => {
+test('权限自检七条 check 齐全', async () => {
   const list = await checks();
   assert.deepEqual(list.map((c) => c.id), ALL_IDS, '七条 check 齐全且顺序不变');
   const oss = list.find((c) => c.id === 'oss');
-  const args = oss.args();
-  assert.equal(args[0], 'oss');
-  assert.equal(args[1], 'ls');
-  assert.ok(args.includes('--sign-version'), '带 --sign-version');
-  assert.equal(args[args.indexOf('--sign-version') + 1], 'v4', '签名版本为 v4');
+  assert.equal(typeof oss.probe, 'function', 'OSS 改走写侧探测函数');
 });
 
-test('OSS check 的 V4 参数追加在末尾，不改动 op 与 ls', async () => {
-  const oss = (await checks()).find((c) => c.id === 'oss');
-  const args = oss.args();
-  assert.deepEqual(args.slice(0, -2), ['oss', 'ls'], '原参数原样保留');
-  assert.deepEqual(args.slice(-2), ['--sign-version', 'v4'], 'V4 追加在末尾');
+test('OSS 探测建桶再删桶，都带 V4 签名与地域', async () => {
+  const exec = fakeExec((_args, cb) => cb(null, '', ''));
+  const { runAllChecks } = loadWithExec(exec);
+  const oss = (await runAllChecks('cn-chengdu', ['oss'])).find((check) => check.id === 'oss');
+  assert.equal(oss.ok, true);
+  assert.equal(exec.calls.length, 2, '先建桶再删桶');
+  const [mb, rb] = exec.calls;
+  assert.deepEqual(mb.slice(0, 2), ['oss', 'mb'], '第一条是建桶');
+  assert.equal(mb[mb.indexOf('--region') + 1], 'cn-chengdu');
+  assert.equal(mb[mb.indexOf('--sign-version') + 1], 'v4');
+  assert.deepEqual(rb.slice(0, 4), ['oss', 'rm', rb[2], '-b'], '第二条把同一个桶删掉');
+  assert.equal(rb[2], mb[2], '删的是刚建的那只桶');
 });
 
 test('其余六条 check 不追加签名版本', async () => {
@@ -82,6 +90,22 @@ test('其余六条 check 不追加签名版本', async () => {
     assert.ok(!args.includes('--sign-version'), `${check.id} 不带 --sign-version`);
     assert.ok(!args.includes('v4'), `${check.id} 不带 v4`);
   }
+});
+
+test('ECS DescribeRegions 显式带资源地域，与 vpc/eip 同口径', async () => {
+  const exec = fakeExec((_args, cb) => cb(null, '', ''));
+  const { runAllChecks } = loadWithExec(exec);
+  const ecs = (await runAllChecks('cn-chengdu', ['ecs'])).find((check) => check.id === 'ecs');
+  assert.equal(ecs.ok, true);
+  assert.deepEqual(exec.calls[0].slice(0, 4), ['ecs', 'DescribeRegions', '--RegionId', 'cn-chengdu']);
+  assert.equal(exec.calls.length, 1, '带地域的只读探测一次就过');
+});
+
+test('余额查询显式固定计费地域，不跟 profile 默认地域走', async () => {
+  const bss = (await checks()).find((check) => check.id === 'bss');
+  const args = bss.args('ap-southeast-1');
+  assert.equal(args.indexOf('--region') >= 0, true, 'QueryAccountBalance 要显式带 --region');
+  assert.equal(args[args.indexOf('--region') + 1], 'cn-hangzhou', '与部署里 QueryOrders 的 BILLING_REGION 同一口径');
 });
 
 test('CDT 明确回 Enabled=false 仍判 cdt-disabled，不按网络类重试', async () => {
@@ -168,4 +192,79 @@ test('RAM 回 Inactive 判账号侧未开通，只跑一次不按网络类重试
   assert.equal(ram.code, 'account-inactive', '账号侧服务未开通不能归到网络兜底');
   assert.equal(callsOf(exec, 'ram'), 1, '重试对未开通的账号无效，不该重跑');
   assert.ok(ram.detail.includes('Inactive'), '原始原因留给页面展示');
+});
+
+test('profile 缺地域的 endpoint 错误归 denied，不按网络类重试', async () => {
+  for (const detail of [
+    'ERROR: unknown endpoint for ecs/undefined',
+    'ERROR: missing region for product Ecs',
+  ]) {
+    const exec = fakeExec((args, cb) => {
+      if (checkId(args) === 'ecs') {
+        cb(Object.assign(new Error(detail), { code: 'MissingRegion' }), '', detail);
+        return;
+      }
+      cb(null, '', '');
+    });
+    const { runAllChecks } = loadWithExec(exec);
+    const ecs = (await runAllChecks('cn-chengdu', ['ecs'])).find((check) => check.id === 'ecs');
+    assert.equal(ecs.ok, false);
+    assert.equal(ecs.code, 'denied', `${detail}：不是网络不通，页面要给重新授权与控制台入口`);
+    assert.equal(callsOf(exec, 'ecs'), 1, '缺地域重试无用，不该按网络类重跑');
+  }
+});
+
+test('OAuth 凭证失效归 denied 且不按网络类重试，网络抖动仍归 network', async () => {
+  for (const detail of [
+    '{"error":"invalid_grant","error_description":"refresh token expired"}',
+    '{"recovery":{"action":"reauthenticate"},"message":"authorization expired"}',
+    'RefreshToken 失效，请重新授权',
+    'ERROR: invalid refresh token (not found)',
+  ]) {
+    const exec = fakeExec((args, cb) => {
+      if (checkId(args) === 'ecs') {
+        cb(Object.assign(new Error(detail), { code: 'InvalidGrant' }), '', detail);
+        return;
+      }
+      cb(null, '', '');
+    });
+    const { classify, runAllChecks } = loadWithExec(exec);
+    assert.equal(classify(detail), 'denied', `${detail}：页面要给重新授权与控制台入口`);
+    const ecs = (await runAllChecks('cn-chengdu', ['ecs'])).find((check) => check.id === 'ecs');
+    assert.equal(ecs.code, 'denied', `${detail}：走权限自检也不能落 network`);
+    assert.equal(callsOf(exec, 'ecs'), 1, '凭证失效重试无用，不该按网络类重跑');
+  }
+  const { classify } = loadWithExec(fakeExec((_args, cb) => cb(null, '', '')));
+  assert.equal(classify('getaddrinfo ENOTFOUND cdt.aliyuncs.com'), 'network', 'DNS 抖动不误伤');
+  assert.equal(classify('timed out'), 'network', '超时不误伤');
+  assert.equal(classify('Access token loaded for profile opc-test'), 'network', '宽泛 token 文本不误伤');
+});
+
+test('AccessKey 失效与签名错归 denied 且不按网络类重试，普通 ENOENT / 网络抖动不误伤', async () => {
+  for (const detail of [
+    'InvalidAccessKeyId.NotFound: specified key does not exist',
+    '{"message":"Specified access key is not found or invalid.","error_code":"InvalidAccessKeyId","status_code":404}',
+    'InvalidAccessKeyId',
+    'SignatureDoesNotMatch: The request signature we calculated does not match',
+    'Unauthorized: authentication failed',
+  ]) {
+    const exec = fakeExec((args, cb) => {
+      if (checkId(args) === 'ecs') {
+        cb(Object.assign(new Error(detail), { code: 'InvalidAccessKeyId' }), '', detail);
+        return;
+      }
+      cb(null, '', '');
+    });
+    const { classify, runAllChecks } = loadWithExec(exec);
+    assert.equal(classify(detail), 'denied', `${detail}：页面要给重新授权与控制台入口`);
+    const ecs = (await runAllChecks('cn-chengdu', ['ecs'])).find((check) => check.id === 'ecs');
+    assert.equal(ecs.code, 'denied', `${detail}：走权限自检也不能落 cli-missing 或 network`);
+    assert.equal(callsOf(exec, 'ecs'), 1, '凭证失效重试无用，不该按网络类重跑');
+  }
+  const { classify } = loadWithExec(fakeExec((_args, cb) => cb(null, '', '')));
+  assert.equal(classify('spawn ENOENT'), 'cli-missing', '普通 ENOENT 仍判没装 CLI');
+  assert.equal(classify('aliyun: command not found'), 'cli-missing', '普通未安装仍判没装 CLI');
+  assert.equal(classify('未安装阿里云 CLI'), 'cli-missing', '中文未安装仍判没装 CLI');
+  assert.equal(classify('getaddrinfo ENOTFOUND cdt.aliyuncs.com'), 'network', 'DNS 抖动不误伤');
+  assert.equal(classify('timed out'), 'network', '超时不误伤');
 });

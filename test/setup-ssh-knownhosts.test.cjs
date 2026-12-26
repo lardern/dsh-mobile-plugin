@@ -1,3 +1,6 @@
+// 本次改动：一键搭建三处非交互 SSH/SCP 补 -o IdentitiesOnly=yes 的守卫与变异证明，避免 ssh-agent 身份耗尽 MaxAuthTries。
+// 本次改动：反馈 7237:21741 —— 补非交互 ssh 的 -n 守卫与去 -n 变异证明，stdin 上传路径不许带 -n。
+// 本次改动：反馈 5843 —— prepareFiles 不再把 frps 写进本机部署目录，清理用例改成断言二进制不落盘、校验过的归档留作缓存。
 // 2026-12-20：反馈 5661:17007 —— 清理用例的假包换成真 tar.gz，跟着 prepareFiles 的内存解包走，不再造 tar 假体。
 // 2026-12-18：known_hosts 路径含单引号会让 OpenSSH 解析失败；残留清理被占用不能中断已校验的安装。
 // 2026-12-18：把参数构造与 EPERM 容错钉在真实函数行为上，变异掉就红。
@@ -88,6 +91,17 @@ function assertSafeKnownHosts(args, label, expected = CURRENT_KNOWN_HOSTS) {
   assert.ok(!optionValues(args).some((value) => value.includes(QUOTE_MARK)), `${label}：-o 选项不能带含单引号的用户目录`);
 }
 
+/** 非交互 ssh 必须 -n 关掉 stdin：Windows OpenSSH 不关 stdin 会让 mkdir/rm 等命令挂到 30 秒超时。 */
+function assertClosedStdin(args, label) {
+  assert.equal(args[0], '-n', `${label}：-n 必须在 ssh 参数最前，关掉 stdin`);
+}
+
+/** 只认 -i 指定的部署私钥：agent 里多身份时 OpenSSH 默认全试，会在真正私钥前耗尽服务端 MaxAuthTries。 */
+function assertIdentitiesOnly(args, label) {
+  assert.equal(optionValues(args).filter((value) => value === 'IdentitiesOnly=yes').length, 1,
+    `${label}：必须只带一个 -o IdentitiesOnly=yes，按 -o 值传入`);
+}
+
 /** known_hosts 取值直接读 process.platform，切一下就能验 Windows 分支，不改实现。 */
 async function withPlatform(platform, fn) {
   const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
@@ -108,6 +122,20 @@ const REVERT_SERVER_TO_PATH = (src) => {
 
 const FRPC_KNOWN_HOSTS_NEEDLE = "'-o', `UserKnownHostsFile=${knownHostsFile()}`,"
 
+const SERVER_NO_STDIN_NEEDLE = "return exec(bin, ['-n', ...sshArgs(ip, command)], timeout)";
+const FRPC_NO_STDIN_NEEDLE = "execFile(bin, [\n      '-n',\n      '-i', keyFile(),";
+const SERVER_IDENTITIES_NEEDLE = "'-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes'";
+const FRPC_IDENTITIES_NEEDLE = "      '-o', 'IdentitiesOnly=yes',\n";
+
+const REVERT_SERVER_IDENTITIES = (src) => {
+  assert.ok(src.includes(SERVER_IDENTITIES_NEEDLE), '变异点必须命中当前实现');
+  return src.replaceAll(SERVER_IDENTITIES_NEEDLE, "'-o', 'BatchMode=yes'");
+};
+const REVERT_FRPC_IDENTITIES = (src) => {
+  assert.ok(src.includes(FRPC_IDENTITIES_NEEDLE), '变异点必须命中当前实现');
+  return src.replace(FRPC_IDENTITIES_NEEDLE, '');
+};
+
 const REVERT_FRPC_TO_NONE = (src) => {
   assert.ok(src.includes(FRPC_KNOWN_HOSTS_NEEDLE), '变异点必须命中当前实现');
   return src.replace(FRPC_KNOWN_HOSTS_NEEDLE, "'-o', 'UserKnownHostsFile=none',");
@@ -122,9 +150,30 @@ test('ssh 参数构造：known_hosts 取平台空设备，含单引号的用户�
   await loaded.exports.ssh('192.0.2.10', 'id -un');
   const call = loaded.calls[0];
   assert.equal(call.bin, 'ssh');
+  assertClosedStdin(call.args, 'ssh');
   assertSafeKnownHosts(call.args, 'ssh');
+  assertIdentitiesOnly(call.args, 'ssh');
   assert.ok(call.args.includes('StrictHostKeyChecking=no'));
   assert.ok(call.args.includes(path.join(process.env.DSH_HOME, 'mobile-deploy-key.pem')), 'identityfile 仍走真实私钥路径');
+});
+
+test('setup 记下独立私钥路径后，ssh / scp / sshLogin 三处 identityfile 一致走这份私钥', async () => {
+  const setupFile = path.join(process.env.DSH_HOME, 'mobile-setup-state.json');
+  const custom = path.join(process.env.DSH_HOME, 'mobile-deploy-key-dsh-mobile-beijing.pem');
+  fs.writeFileSync(setupFile, JSON.stringify({ keyPairName: 'dsh-mobile-beijing', keyFile: custom }));
+  try {
+    const server = loadWithExecFile('lib/agent/setup-deploy-server.js', (src) => src, ['ssh', 'scp']);
+    await server.exports.ssh('192.0.2.10', 'id -un');
+    await server.exports.scp('192.0.2.10', ['frps']);
+    const frpc = loadWithExecFile('lib/agent/setup-frpc.js', (src) => src, ['sshLogin']);
+    await frpc.exports.sshLogin('192.0.2.10');
+    for (const call of [...server.calls, ...frpc.calls]) {
+      assert.ok(call.args.includes(custom), `${call.bin} 的 identityfile 必须走 setup 当前私钥`);
+      assertIdentitiesOnly(call.args, call.bin);
+    }
+  } finally {
+    fs.rmSync(setupFile, { force: true });
+  }
 });
 
 test('scp 参数构造：同样不把含单引号的 known_hosts 路径交给 OpenSSH', async () => {
@@ -133,6 +182,7 @@ test('scp 参数构造：同样不把含单引号的 known_hosts 路径交给 Op
   const call = loaded.calls[0];
   assert.equal(call.bin, 'scp');
   assertSafeKnownHosts(call.args, 'scp');
+  assertIdentitiesOnly(call.args, 'scp');
 });
 
 test('sshLogin 参数构造：设备接入握手也不受单引号用户目录影响', async () => {
@@ -141,7 +191,42 @@ test('sshLogin 参数构造：设备接入握手也不受单引号用户目录�
   assert.deepEqual(result, { ok: true });
   const call = loaded.calls[0];
   assert.equal(call.bin, 'ssh');
+  assertClosedStdin(call.args, 'sshLogin');
   assertSafeKnownHosts(call.args, 'sshLogin');
+  assertIdentitiesOnly(call.args, 'sshLogin');
+});
+
+test('变异：撤掉 ssh 的 -n，关闭 stdin 断言转红', async () => {
+  const loaded = loadWithExecFile('lib/agent/setup-deploy-server.js', (src) => {
+    assert.ok(src.includes(SERVER_NO_STDIN_NEEDLE), '变异点必须命中当前实现');
+    return src.replace(SERVER_NO_STDIN_NEEDLE, 'return exec(bin, sshArgs(ip, command), timeout)');
+  }, ['ssh']);
+  await loaded.exports.ssh('192.0.2.10', 'id -un');
+  assert.throws(() => assertClosedStdin(loaded.calls[0].args, 'ssh 变异'), /-n 必须在 ssh 参数最前/);
+});
+
+test('变异：撤掉 sshLogin 的 -n，关闭 stdin 断言转红', async () => {
+  const loaded = loadWithExecFile('lib/agent/setup-frpc.js', (src) => {
+    assert.ok(src.includes(FRPC_NO_STDIN_NEEDLE), '变异点必须命中当前实现');
+    return src.replace(FRPC_NO_STDIN_NEEDLE, "execFile(bin, [\n      '-i', keyFile(),");
+  }, ['sshLogin']);
+  await loaded.exports.sshLogin('192.0.2.10');
+  assert.throws(() => assertClosedStdin(loaded.calls[0].args, 'sshLogin 变异'), /-n 必须在 ssh 参数最前/);
+});
+
+test('变异：撤掉 setup-deploy-server 的 IdentitiesOnly=yes，ssh/scp 断言转红', async () => {
+  const loaded = loadWithExecFile('lib/agent/setup-deploy-server.js', REVERT_SERVER_IDENTITIES, ['ssh', 'scp']);
+  await loaded.exports.ssh('192.0.2.10', 'id -un');
+  await loaded.exports.scp('192.0.2.10', ['frps']);
+  assert.equal(loaded.calls.length, 2);
+  assert.throws(() => assertIdentitiesOnly(loaded.calls[0].args, 'ssh 变异'), /IdentitiesOnly=yes/);
+  assert.throws(() => assertIdentitiesOnly(loaded.calls[1].args, 'scp 变异'), /IdentitiesOnly=yes/);
+});
+
+test('变异：撤掉 setup-frpc 的 IdentitiesOnly=yes，sshLogin 断言转红', async () => {
+  const loaded = loadWithExecFile('lib/agent/setup-frpc.js', REVERT_FRPC_IDENTITIES, ['sshLogin']);
+  await loaded.exports.sshLogin('192.0.2.10');
+  assert.throws(() => assertIdentitiesOnly(loaded.calls[0].args, 'sshLogin 变异'), /IdentitiesOnly=yes/);
 });
 
 test('Windows 上 known_hosts 取 NUL：Win32-OpenSSH 不认 none', async () => {
@@ -151,10 +236,13 @@ test('Windows 上 known_hosts 取 NUL：Win32-OpenSSH 不认 none', async () => 
     await server.exports.scp('192.0.2.10', ['frps']);
     assertSafeKnownHosts(server.calls.find((call) => call.bin === 'ssh').args, 'ssh win32', 'NUL');
     assertSafeKnownHosts(server.calls.find((call) => call.bin === 'scp').args, 'scp win32', 'NUL');
+    assertIdentitiesOnly(server.calls.find((call) => call.bin === 'ssh').args, 'ssh win32');
+    assertIdentitiesOnly(server.calls.find((call) => call.bin === 'scp').args, 'scp win32');
 
     const frpc = loadWithExecFile('lib/agent/setup-frpc.js', (src) => src, ['sshLogin']);
     await frpc.exports.sshLogin('192.0.2.10');
     assertSafeKnownHosts(frpc.calls[0].args, 'sshLogin win32', 'NUL');
+    assertIdentitiesOnly(frpc.calls[0].args, 'sshLogin win32');
   });
 });
 
@@ -349,12 +437,9 @@ const FAKE_HASH = crypto.createHash('sha256').update(FAKE_ARCHIVE).digest('hex')
 /** 这一轮只盯清理：注入一份同哈希的假包给真正的下载与 verifyArchive，不碰公网、也不绕过校验函数。 */
 const FAKE_ASSET = { ...ASSETS['linux-x64'], sha256: FAKE_HASH };
 const REVERT_CLEANUP = (src) => {
-  const first = 'try { fs.rmSync(archive, { force: true }); } catch { /* 占着就下次再清 */ }';
   const second = 'try { fs.rmSync(path.join(dir, `frp_${FRP_VERSION}_linux_amd64`), { recursive: true, force: true }); } catch { /* 同上 */ }';
-  assert.ok(src.includes(first) && src.includes(second), '变异点必须命中当前实现');
-  return src
-    .replace(first, 'fs.rmSync(archive, { force: true });')
-    .replace(second, 'fs.rmSync(path.join(dir, `frp_${FRP_VERSION}_linux_amd64`), { recursive: true, force: true });');
+  assert.ok(src.includes(second), '变异点必须命中当前实现');
+  return src.replace(second, 'fs.rmSync(path.join(dir, `frp_${FRP_VERSION}_linux_amd64`), { recursive: true, force: true });');
 };
 
 async function prepareWithCleanupError(transform) {
@@ -390,13 +475,13 @@ async function prepareWithCleanupError(transform) {
 async function assertPrepareSurvivesCleanupError(transform = (src) => src) {
   const { secret, rmTargets, work } = await prepareWithCleanupError(transform);
   assert.match(secret, /^[0-9a-f]{48}$/);
-  assert.ok(rmTargets.some((target) => target.endsWith('frp.tar.gz')), '确实走到了归档清理');
   assert.ok(rmTargets.some((target) => target.includes(`frp_${FRP_VERSION}_linux_amd64`)), '确实走到了解包目录清理');
-  assert.ok(fs.existsSync(path.join(work, 'frps')), '已落盘的二进制还在');
+  assert.ok(fs.existsSync(path.join(work, 'frp.tar.gz')), '校验过的归档留着当预取缓存');
+  assert.ok(!fs.existsSync(path.join(work, 'frps')), 'frps 只留在内存，本机部署目录没有可被删的二进制');
   assert.ok(fs.existsSync(path.join(work, 'frps.toml')), '配置照常写完');
 }
 
-test('prepareFiles：归档/解包清理抛 EPERM 仍完成安装，不中断已校验的 frps', async () => {
+test('prepareFiles：解包残留清理抛 EPERM 仍完成安装，不中断已校验的 frps', async () => {
   await assertPrepareSurvivesCleanupError();
 });
 

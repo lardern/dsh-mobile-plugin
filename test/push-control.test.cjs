@@ -1,3 +1,6 @@
+// 2026-12-26：断言完成 / 失败推送的 endedAt 透传（没有有效值时不许出现该字段）。
+// 2026-12-26：补结算卡 forgetCard（清盘 + 挡在途失败回灌）与重复入队不续 TTL 的用例。
+// 2026-12-25：补 eventId 形状、落盘 outbox 的入队 / 重放 / 幂等 / 有界，以及 target-not-ready 补发。
 // 2026-12-19：补授权卡的载荷上限断言（多语言题面与图标不进 APNs）。
 // 2026-12-17：离线推送出口的守卫——触发点、请求形状、失败退避、无令牌静默跳过。
 'use strict';
@@ -14,10 +17,14 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
 const { createPushNotifier, revokePushToken } = require('../lib/mobile/push-notify.js');
+const {
+  createPushOutbox, MAX_OUTBOX_ENTRIES, OUTBOX_TTL_MS,
+} = require('../lib/mobile/push-outbox.js');
 const { controlPushTargetOf } = require('../lib/relay/control-token.js');
 
 const BASE = 'https://control.test/findme';
@@ -29,6 +36,30 @@ const question = {
   questions: [{ id: 'q1', question: 'Choose one', options: [{ label: 'A' }, { label: 'B' }] }],
 };
 const drain = () => new Promise((resolve) => setImmediate(resolve));
+
+/** 等到条件成立（真实时间上限）：outbox 的落盘 / 重放都是异步的，固定拍数在慢机器上会飘。 */
+async function waitFor(predicate, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) return Boolean(predicate());
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return true;
+}
+
+function tempOutboxFile(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-push-outbox-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return path.join(dir, 'mobile-push-outbox.json');
+}
+
+function readOutbox(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return { version: 1, entries: [] };
+  }
+}
 
 /** 走真实的目标取值器：状态里没有令牌就与生产上一样回 null。 */
 function fixture(t, state = { controlToken: TOKEN, instanceId: 'instance-1' }, options = {}) {
@@ -42,21 +73,42 @@ function fixture(t, state = { controlToken: TOKEN, instanceId: 'instance-1' }, o
     controlTarget: () => controlPushTargetOf(state, BASE),
     workspaceIdOf: async () => 'workspace-1',
     retryDelaysMs: options.retryDelaysMs || [0, 0, 0],
+    instanceId: () => state.instanceId,
+    ...(options.outboxFile ? { outboxFile: options.outboxFile } : {}),
   });
+  if (options.startOutbox) notifier.startOutbox();
+  t.after(() => notifier.stopOutbox());
   return { state, posts, notifier };
+}
+
+/** 不自带 fetch 假体的出口：重放用例要在同一个测试里起两次（模拟插件重启）。 */
+function notifierFor(state, outboxFile) {
+  return createPushNotifier({
+    controlTarget: () => controlPushTargetOf(state, BASE),
+    workspaceIdOf: async () => 'workspace-1',
+    retryDelaysMs: [0, 0, 0],
+    instanceId: () => state.instanceId,
+    ...(outboxFile ? { outboxFile } : {}),
+  });
 }
 
 test('完成 / 失败 / 审批 / 提问都打 /push/send，且带设备令牌', async (t) => {
   const { posts, notifier } = fixture(t);
   await notifier.notifyInteraction('session-1', approval);
   await notifier.notifyInteraction('session-1', question);
-  await notifier.notifyTurnEnded('session-1', { turn: 1, status: 'completed' }, 'Task');
-  await notifier.notifyTurnEnded('session-1', { turn: 2, status: 'failed' }, 'Task');
+  await notifier.notifyTurnEnded('session-1', { turn: 1, status: 'completed', endedAt: 1_765_000_000_123 }, 'Task');
+  await notifier.notifyTurnEnded('session-1', { turn: 2, status: 'failed', endedAt: Number.NaN }, 'Task');
   await drain();
 
   assert.equal(posts.length, 4);
   assert.deepEqual(posts.map(p => p.payload.interaction?.kind || p.payload.kind),
     ['approval', 'question', 'completed', 'failed']);
+  assert.deepEqual(posts.map(p => p.payload.eventId), [
+    'session-1:card:rpc-approval:a-1',
+    'session-1:card:rpc-question:',
+    'session-1:turn:1:completed',
+    'session-1:turn:2:failed',
+  ], 'eventId 形状是总控持久幂等的键：完成 / 失败按 turn，卡按 rpcId + approvalId（提问为空）');
   for (const post of posts) {
     assert.equal(post.url, `${BASE}/push/send`);
     assert.equal(post.method, 'POST');
@@ -68,6 +120,21 @@ test('完成 / 失败 / 审批 / 提问都打 /push/send，且带设备令牌', 
   assert.equal(posts[0].payload.interaction.approvalId, 'a-1');
   assert.equal(posts[1].payload.interaction.questions[0].question, 'Choose one');
   assert.deepEqual(posts.slice(2).map(p => p.payload.body), ['✓', '✗']);
+  assert.equal(posts[2].payload.endedAt, 1_765_000_000_123, '完成推送要带事实里的 endedAt（Unix 毫秒）');
+  assert.equal('endedAt' in posts[3].payload, false, '没有有限正数的 endedAt 时不许把 undefined / NaN 序列化进去');
+});
+
+test('审批卡占位 approvalId 换真 id 时换 eventId 重发，不被去重吃掉', async (t) => {
+  const { posts, notifier } = fixture(t);
+  await notifier.notifyInteraction('session-upgrade-live', { ...approval, approvalId: 'm-placeholder' });
+  await notifier.notifyInteraction('session-upgrade-live', { ...approval, approvalId: 'a-real' });
+  await drain();
+  assert.equal(posts.length, 2, '内容升级必须再送一帧');
+  assert.deepEqual(posts.map(p => p.payload.eventId), [
+    'session-upgrade-live:card:rpc-approval:m-placeholder',
+    'session-upgrade-live:card:rpc-approval:a-real',
+  ]);
+  assert.deepEqual(posts.map(p => p.payload.interaction.approvalId), ['m-placeholder', 'a-real']);
 });
 
 test('Computer Use 授权卡的推送不带宽图标与多语言题面（APNs 一条只有 4KB）', async (t) => {
@@ -158,6 +225,7 @@ test('瞬时失败按退避重试，成功的那一次才记去重', async (t) =
 });
 
 test('重试用尽也不抛错，日志带真实原因与尝试次数', async (t) => {
+  const outboxFile = tempOutboxFile(t);
   const posts = [];
   t.mock.method(globalThis, 'fetch', async (url) => {
     posts.push({ url });
@@ -168,7 +236,9 @@ test('重试用尽也不抛错，日志带真实原因与尝试次数', async (t
   const state = { controlToken: TOKEN, instanceId: 'instance-1' };
   const notifier = createPushNotifier({
     controlTarget: () => controlPushTargetOf(state, BASE),
+    instanceId: () => state.instanceId,
     retryDelaysMs: [0, 0, 0],
+    outboxFile,
   });
 
   await assert.doesNotReject(notifier.notifyInteraction('session-1', question), '失败不该把调用方打红');
@@ -178,6 +248,8 @@ test('重试用尽也不抛错，日志带真实原因与尝试次数', async (t
   assert.ok(drop, '丢了要留一行日志');
   assert.equal(drop[1].reason, 'http-500');
   assert.equal(drop[1].attempts, 4);
+  assert.equal(drop[1].queued, true, '短重试耗尽后要进 outbox，不能永久丢');
+  assert.equal(notifier.outbox.size(), 1);
 });
 
 test('fetch 抛错带上底层原因，不混成一句 send-failed', async (t) => {
@@ -193,6 +265,338 @@ test('fetch 抛错带上底层原因，不混成一句 send-failed', async (t) =
   await drain();
   const drop = warns.find(call => call[0] && String(call[0]).includes('push dropped'));
   assert.match(drop[1].reason, /^fetch-error: socket hang up$/);
+});
+
+/**
+ * 总控目标还没就绪（没拿到设备令牌 / 没连上总控）时，短重试用不上，但这一帧不能丢：
+ * 先落盘，等令牌到位后由 flush 补发，成功才删。条目形状是插件重启后能重放的契约。
+ */
+test('target-not-ready 入落盘 outbox：令牌到位后 flush 补发，成功才删', async (t) => {
+  const outboxFile = tempOutboxFile(t);
+  const posts = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    posts.push({ url, ...init, payload: JSON.parse(init.body) });
+    return { ok: true };
+  });
+  t.mock.method(console, 'warn', () => {});
+  const state = { instanceId: 'instance-1' }; // 只有实例号，没有 controlToken
+  const notifier = notifierFor(state, outboxFile);
+  t.after(() => notifier.stopOutbox());
+  notifier.startOutbox();
+
+  await notifier.notifyTurnEnded('session-queue', { turn: 4, status: 'failed' }, 'Task');
+  assert.equal(await waitFor(() => readOutbox(outboxFile).entries.length === 1), true, '目标未就绪也要先落盘');
+  assert.equal(posts.length, 0, '目标没就绪时一发都不发');
+  const entry = readOutbox(outboxFile).entries[0];
+  assert.deepEqual(Object.keys(entry).sort(),
+    ['attempts', 'createdAt', 'eventId', 'expiresAt', 'instanceId', 'nextAt', 'payload'],
+    '队列条目必须带稳定 eventId、实例号、载荷、尝试次数、下次时间与期限');
+  assert.equal(entry.eventId, 'session-queue:turn:4:failed');
+  assert.equal(entry.instanceId, 'instance-1');
+  assert.equal(entry.payload.eventId, entry.eventId);
+  assert.ok(entry.expiresAt > entry.createdAt, '每条必须有 TTL，deque 才能有界');
+
+  state.controlToken = TOKEN;
+  await notifier.flushOutbox({ force: true });
+  assert.equal(posts.length, 1, '令牌到位后必须补发');
+  assert.equal(posts[0].payload.eventId, 'session-queue:turn:4:failed');
+  assert.equal(readOutbox(outboxFile).entries.length, 0, '成功之后才删');
+});
+
+/**
+ * 占位 approvalId → 真 id 是内容升级：eventId 必须跟着换，旧的占位帧要从盘上淘汰；
+ * 插件重启后内存里没有上一帧也要能认出同一张卡（按载荷里的会话 + rpcId 归并）。
+ */
+test('审批卡内容升级换 eventId，重启后也能淘汰盘上的占位帧', async (t) => {
+  const outboxFile = tempOutboxFile(t);
+  const posts = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    posts.push({ url, ...init, payload: JSON.parse(init.body) });
+    return { ok: true };
+  });
+  t.mock.method(console, 'warn', () => {});
+  const state = { instanceId: 'instance-1' };
+  const placeholder = { ...approval, approvalId: 'm-placeholder' };
+  const real = { ...approval, approvalId: 'a-real' };
+
+  const first = notifierFor(state, outboxFile);
+  first.startOutbox();
+  await first.notifyInteraction('session-upgrade', placeholder);
+  assert.equal(await waitFor(() => readOutbox(outboxFile).entries.length === 1), true);
+  assert.equal(readOutbox(outboxFile).entries[0].eventId, 'session-upgrade:card:rpc-approval:m-placeholder');
+  first.stopOutbox();
+
+  const second = notifierFor(state, outboxFile);
+  t.after(() => second.stopOutbox());
+  second.startOutbox();
+  await second.notifyInteraction('session-upgrade', real);
+  assert.equal(await waitFor(() => {
+    const entries = readOutbox(outboxFile).entries;
+    return entries.length === 1 && entries[0].eventId === 'session-upgrade:card:rpc-approval:a-real';
+  }), true, '同一个 rpcId 的占位帧必须被真 id 帧替换，而不是两条都留着');
+
+  state.controlToken = TOKEN;
+  await second.flushOutbox({ force: true });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].payload.eventId, 'session-upgrade:card:rpc-approval:a-real');
+  assert.equal(posts[0].payload.interaction.approvalId, 'a-real');
+  assert.equal(readOutbox(outboxFile).entries.length, 0);
+});
+
+test('在途占位帧失败、真 id 接着成功时，盘上不留下过期的占位条目', async (t) => {
+  const outboxFile = tempOutboxFile(t);
+  const posts = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const payload = JSON.parse(init.body);
+    posts.push(payload);
+    return payload.eventId.endsWith(':m-placeholder')
+      ? { ok: false, status: 503 }
+      : { ok: true };
+  });
+  t.mock.method(console, 'warn', () => {});
+  const state = { controlToken: TOKEN, instanceId: 'instance-1' };
+  const notifier = notifierFor(state, outboxFile);
+  t.after(() => notifier.stopOutbox());
+
+  // 两发几乎同时到：占位帧在飞，真 id 那一发排在它后面（同一张卡的在途合并）。
+  const first = notifier.notifyInteraction('session-race', { ...approval, approvalId: 'm-placeholder' });
+  const second = notifier.notifyInteraction('session-race', { ...approval, approvalId: 'a-real' });
+  await Promise.all([first, second]);
+  await drain();
+  assert.equal(notifier.outbox.size(), 0, '真 id 成功之后旧的占位条目必须被清掉');
+  assert.equal(readOutbox(outboxFile).entries.length, 0);
+  assert.equal(posts.at(-1).interaction.approvalId, 'a-real');
+});
+
+/** 插件重启（新 notifier 实例）必须从盘上读回队列并重放；同一个 eventId 只发一次。 */
+test('outbox 落盘后重启能重放，同 eventId 幂等', async (t) => {
+  const outboxFile = tempOutboxFile(t);
+  const posts = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    posts.push({ url, ...init, payload: JSON.parse(init.body) });
+    return { ok: true };
+  });
+  t.mock.method(console, 'warn', () => {});
+  const state = { instanceId: 'instance-1' };
+  const first = notifierFor(state, outboxFile);
+  first.startOutbox();
+  await first.notifyTurnEnded('session-replay', { turn: 1, status: 'completed' }, 'Task');
+  assert.equal(await waitFor(() => readOutbox(outboxFile).entries.length === 1), true);
+  first.stopOutbox();
+  assert.equal(posts.length, 0);
+
+  state.controlToken = TOKEN;
+  const second = notifierFor(state, outboxFile);
+  t.after(() => second.stopOutbox());
+  second.startOutbox();
+  await second.flushOutbox({ force: true });
+  assert.equal(posts.length, 1, '重启后必须把上一进程没送出去的补上');
+  assert.equal(posts[0].payload.eventId, 'session-replay:turn:1:completed');
+  assert.equal(readOutbox(outboxFile).entries.length, 0);
+
+  await second.notifyTurnEnded('session-replay', { turn: 1, status: 'completed' }, 'Task');
+  await drain();
+  assert.equal(posts.length, 1, '送出去过的同 eventId 不再发第二遍');
+});
+
+/** outbox 自身：同 eventId 一条、内容升级覆盖、超限留新去旧、到期不发送。 */
+test('outbox 队列有界且同 eventId 幂等：覆盖载荷、按 TTL / 条数淘汰', async (t) => {
+  const file = tempOutboxFile(t);
+  const sent = [];
+  const box = createPushOutbox({
+    file,
+    send: async (payload) => { sent.push(payload); return { ok: true }; },
+    maxEntries: 3,
+    ttlMs: 1_000,
+  });
+  assert.equal(box.enqueue({ eventId: 's:card:r1', instanceId: 'i', payload: { eventId: 's:card:r1', body: '占位' } }), true);
+  box.enqueue({ eventId: 's:card:r1', instanceId: 'i', payload: { eventId: 's:card:r1', body: '真 id' } });
+  assert.equal(box.size(), 1, '同 eventId 只留一条');
+  const saved = readOutbox(file).entries[0];
+  assert.equal(saved.payload.body, '真 id', '内容升级覆盖旧载荷');
+
+  for (let i = 0; i < 5; i += 1) {
+    box.enqueue({ eventId: `s:turn:${i}:completed`, instanceId: 'i', payload: { eventId: `s:turn:${i}:completed` } });
+  }
+  assert.equal(box.size(), 3, '超过条数上限要淘汰最旧的');
+  assert.deepEqual(box.snapshot().map((entry) => entry.eventId),
+    ['s:turn:2:completed', 's:turn:3:completed', 's:turn:4:completed'], '留新去旧，别把还没送出去的最新那条挤掉');
+
+  await box.flush({ force: true });
+  assert.equal(sent.length, 3);
+  assert.equal(readOutbox(file).entries.length, 0);
+
+  box.enqueue({
+    eventId: 'expired:turn:1:failed',
+    instanceId: 'i',
+    payload: { eventId: 'expired:turn:1:failed' },
+    createdAt: Date.now() - 10_000,
+    expiresAt: Date.now() - 1,
+  });
+  await box.flush({ force: true });
+  assert.equal(sent.length, 3, '过期条目不能再发');
+  assert.equal(box.size(), 0);
+  assert.ok(MAX_OUTBOX_ENTRIES > 0 && OUTBOX_TTL_MS > 0, '生产默认也要有界');
+});
+
+test('同 eventId 重复入队不把 24h TTL 往后推', () => {
+  let at = 1_000;
+  const box = createPushOutbox({ now: () => at, ttlMs: 10_000 });
+  const enqueue = (body) => box.enqueue({
+    eventId: 'session-1:card:rpc-1:a-1',
+    instanceId: 'i',
+    payload: { eventId: 'session-1:card:rpc-1:a-1', body },
+  });
+  enqueue('占位');
+  const first = box.snapshot()[0];
+  at = 6_000;
+  enqueue('真 id');
+  const second = box.snapshot()[0];
+  assert.equal(second.eventId, first.eventId, '同 eventId 只留一条');
+  assert.equal(second.createdAt, first.createdAt, '入队时间保留');
+  assert.equal(second.expiresAt, first.expiresAt, '重复入队不能把到期时间往后推');
+  assert.equal(second.payload.body, '真 id', '载荷照旧覆盖');
+});
+
+test('卡片结算后 forgetCard 清掉盘上条目，flush 不再发那张卡', async (t) => {
+  const outboxFile = tempOutboxFile(t);
+  const posts = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    posts.push(JSON.parse(init.body));
+    return { ok: true };
+  });
+  t.mock.method(console, 'warn', () => {});
+  const state = { instanceId: 'instance-1' }; // 目标未就绪：这张卡先进 outbox
+  const notifier = notifierFor(state, outboxFile);
+  t.after(() => notifier.stopOutbox());
+  notifier.startOutbox();
+
+  await notifier.notifyInteraction('session-settled', approval);
+  assert.equal(await waitFor(() => readOutbox(outboxFile).entries.length === 1), true, '卡片要先落盘');
+  assert.equal(notifier.forgetCard('session-settled', approval.rpcId), true);
+  assert.equal(notifier.outbox.size(), 0, '结算后盘上同卡条目立刻清掉');
+  assert.equal(readOutbox(outboxFile).entries.length, 0);
+
+  state.controlToken = TOKEN;
+  await notifier.flushOutbox({ force: true });
+  assert.equal(posts.length, 0, '结算过的卡不许再重放');
+
+  await notifier.notifyInteraction('session-settled', approval);
+  await notifier.flushOutbox({ force: true });
+  assert.equal(posts.length, 0, '结算后迟到的同一张卡也不再上路');
+});
+
+test('结算时还在途的发送随后失败，不把已结算的卡塞回 outbox', async (t) => {
+  const outboxFile = tempOutboxFile(t);
+  let releaseFetch = () => {};
+  let markStarted = () => {};
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  t.mock.method(globalThis, 'fetch', async () => {
+    markStarted();
+    await new Promise((resolve) => { releaseFetch = resolve; });
+    return { ok: false, status: 503 };
+  });
+  t.mock.method(console, 'warn', () => {});
+  const state = { controlToken: TOKEN, instanceId: 'instance-1' };
+  const notifier = createPushNotifier({
+    controlTarget: () => controlPushTargetOf(state, BASE),
+    instanceId: () => state.instanceId,
+    retryDelaysMs: [], // 只试一次，失败就落到「要不要入队」那一步
+    outboxFile,
+  });
+  t.after(() => notifier.stopOutbox());
+
+  const pending = notifier.notifyInteraction('session-inflight', approval);
+  await started;
+  assert.equal(notifier.forgetCard('session-inflight', approval.rpcId), true, '结算发生在发送在途时');
+  releaseFetch();
+  await pending;
+  assert.equal(notifier.outbox.size(), 0, '在途失败的那一发不许再把卡塞回 outbox');
+  assert.equal(readOutbox(outboxFile).entries.length, 0);
+});
+
+test('审批卡先入 outbox，结算后 flush 不再发这张卡（装配壳形状）', async (t) => {
+  const outboxFile = tempOutboxFile(t);
+  const posts = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    posts.push(JSON.parse(init.body));
+    return { ok: true };
+  });
+  t.mock.method(console, 'warn', () => {});
+  const state = { instanceId: 'instance-1' }; // 目标未就绪：卡先进 outbox
+  const notifier = notifierFor(state, outboxFile);
+  t.after(() => notifier.stopOutbox());
+  notifier.startOutbox();
+
+  // 装配层的晚绑定壳：卡照常推，结算清理走同一出口的 forgetCard。
+  const cards = [];
+  const notify = (sessionId, card, hints) => {
+    cards.push(card);
+    void notifier.notifyInteraction(sessionId, card, hints);
+  };
+  notify.forgetCard = (sessionId, rpcId) => notifier.forgetCard(sessionId, rpcId);
+
+  const approvals = require('../lib/mobile/approvals.js');
+  approvals.resetForTest();
+  t.after(() => approvals.resetForTest());
+  const listeners = new Map();
+  const ctx = {
+    listeners,
+    apiProxy: { respond: async () => ({ accepted: false }) },
+    on(name, listener, options) {
+      const list = listeners.get(name) || [];
+      list.push({ listener, options });
+      listeners.set(name, list);
+      return () => {
+        const index = list.findIndex((entry) => entry.listener === listener);
+        if (index >= 0) list.splice(index, 1);
+      };
+    },
+  };
+  approvals.installApprovalBridge(ctx, notify);
+  const runHook = (request) => {
+    const chain = (ctx.listeners.get('approval/request') || []).map((entry) => entry.listener);
+    const step = (index) => (index < chain.length
+      ? chain[index](request, () => step(index + 1))
+      : new Promise(() => {}));
+    return Promise.resolve(step(0));
+  };
+  const session = { id: 'session-settle-outbox' };
+  void runHook({ agent: { session }, toolName: 'bash', callId: 'call-1', reason: 'escalate sandbox: x' });
+  assert.equal(await waitFor(() => readOutbox(outboxFile).entries.length === 1), true, '卡片要先落盘');
+  const card = cards.find((frame) => frame && frame.type === 'approval/requested');
+  assert.ok(card, '钩子绑上后应先出卡');
+
+  // 结算：approval/decided 会让桥收掉挂起项，并通过装配壳的 forgetCard 清掉盘上这张卡。
+  for (const { listener } of ctx.listeners.get('session/event') || []) {
+    listener(session, { type: 'approval/decided', data: { id: card.approvalId, outcome: 'allowed-once' } });
+  }
+  assert.equal(notifier.outbox.size(), 0, '结算后 outbox 里不许再留着这张卡');
+  assert.equal(readOutbox(outboxFile).entries.length, 0);
+
+  state.controlToken = TOKEN;
+  await notifier.flushOutbox({ force: true });
+  assert.equal(posts.length, 0, '结算过的审批卡不许再重放成幽灵通知');
+});
+
+/** 后台退避：第一次失败不删，按 nextAt 再试，成功后才从盘上消失。 */
+test('outbox 后台按退避重试，成功后才删', async (t) => {
+  const file = tempOutboxFile(t);
+  const attempts = [];
+  const box = createPushOutbox({
+    file,
+    retryDelaysMs: [10],
+    send: async (payload) => {
+      attempts.push(payload.eventId);
+      return attempts.length === 1 ? { ok: false, reason: 'http-500' } : { ok: true };
+    },
+  });
+  t.after(() => box.stop());
+  box.enqueue({ eventId: 'retry:turn:1:failed', instanceId: 'i', payload: { eventId: 'retry:turn:1:failed' } });
+  box.start();
+  assert.equal(await waitFor(() => attempts.length >= 2, 1_000), true, '退避到点必须再试');
+  assert.equal(box.size(), 0, '成功之后才删');
+  assert.equal(readOutbox(file).entries.length, 0);
 });
 
 test('装配层把出口接在镜像调度器与两张卡桥上，不再按地址上报开关放行', () => {

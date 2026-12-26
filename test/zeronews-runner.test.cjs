@@ -1,3 +1,7 @@
+// 2026-12-25：公网体检 null 不累计 public-dead（上传占满隧道时的超时不该停客户端），明确 false 仍按宽限判死。
+// 2026-12-25：登录前旧守护进程与 CLI status 矛盾时官方 shutdown 后重 spawn（7355:22121）。
+// 本次改动：公网入口真探守卫——连续打不通才判 public-dead，探不了不累计，通了不误判。
+// 本次改动：等云端超时守卫补一条——status 无原文、只有客户端日志写原因时也要带出来（feedback 5836）。
 // 2026-12-20：连上后固定 .active-binary 的守卫——缓存副本连上要 pin、重连读 marker 不选 /Applications、未登录副本不 pin（5642:16901）。
 // 2026-12-18：resetConfigured() 复位「已配置」，断线（stop）不复位（5008:14985）。
 // 2026-12-11：等云端超时守卫——文案要点明端口可能被另一份 ZeroNews 占用、透出 CLI 失败原文，retryable 仍为真（3360 问题一）。
@@ -821,6 +825,114 @@ test('config.yml 身份只认 client_id / cloud_server_addr 两个顶层键，�
   assert.deepEqual(parseConfigIdentity('nonsense'), { clientId: '', node: '' });
 });
 
+/**
+ * 登录前旧守护进程现场：先 attach 上正在跑的进程，再模拟登录写盘 config.yml，
+ * 此时 CLI status 报 login/configured=true、connected=false，本机 /api/v1/status 仍停在登录前。
+ */
+function staleDaemonHarness(t, { localStatus = () => ({ configured: false, login: false }), shutdownFixes = true } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zn-stale-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const binary = path.join(dir, 'zeronews');
+  fs.writeFileSync(binary, 'fake-binary');
+  fs.writeFileSync(path.join(dir, 'config.yml'),
+    `client_id: ${OWN_IDENTITY.clientId}\ncloud_server_addr: ${OWN_IDENTITY.node}\n`);
+  const events = [];
+  const sleeps = [];
+  const logs = [];
+  let stale = false;
+  let shutdownDone = false;
+  let staleStatusCalls = 0;
+  let localCalls = 0;
+  const cliStatusJson = () => JSON.stringify({
+    login: true, configured: true,
+    connected: !stale || (shutdownDone ? shutdownFixes : ++staleStatusCalls > 1),
+    client_id: OWN_IDENTITY.clientId, cloud_server_addr: OWN_IDENTITY.node,
+  });
+  const runImpl = async (_bin, args) => {
+    events.push(args[0]);
+    if (args[0] === 'status') return { code: 0, stdout: cliStatusJson(), stderr: '' };
+    if (args[0] === 'shutdown') shutdownDone = true;
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const fetchImpl = async (url) => {
+    const key = url.replace(/^https?:\/\/[^/]+/, '');
+    if (key === '/healthz') return { ok: true, json: async () => ({}) };
+    if (key === '/api/v1/status') {
+      localCalls += 1;
+      const reply = localStatus();
+      if (reply === 'unreadable') return { ok: false };
+      if (reply === 'malformed') return { ok: true, json: async () => { throw new Error('bad json'); } };
+      return { ok: true, json: async () => reply };
+    }
+    if (key === '/api/v1/endpoints') return { ok: true, json: async () => ({ data: { items: [{ type: 'HTTPS', domain: 'reuse.example.com', status: 'active' }] } }) };
+    return { ok: false };
+  };
+  const spawnImpl = (_bin, args) => { events.push(`spawn:${args[0]}`); return { on() {}, unref() {}, kill() {} }; };
+  const runner = createZeroNewsRunner({
+    ensure: async () => ({ ok: true, path: binary }),
+    portOf: () => 49906, identityOf: () => OWN_IDENTITY, fetchImpl, runImpl, spawnImpl,
+    log: (message) => logs.push(String(message)),
+    sleepImpl: async (ms) => { sleeps.push(ms); },
+  });
+  return {
+    runner, events, sleeps, logs,
+    markStale: () => { stale = true; staleStatusCalls = 0; localCalls = 0; events.length = 0; },
+    localCalls: () => localCalls,
+  };
+}
+
+test('登录前旧守护进程：CLI 已 login/configured 而本机 API 明确未配置，shutdown 一次再 spawn start 连上（7355:22121）', async (t) => {
+  const h = staleDaemonHarness(t);
+  assert.equal((await h.runner.start()).phase, 'connected', '先 attach 上登录前已在跑的进程');
+  h.markStale();
+  const s = await h.runner.start();
+  assert.equal(s.phase, 'connected');
+  assert.deepEqual(h.events.filter((e) => e === 'shutdown' || e === 'spawn:start'), ['shutdown', 'spawn:start'],
+    '旧进程先官方 shutdown，再按新配置 spawn start');
+  assert.equal(h.events.filter((e) => e === 'shutdown').length, 1, '一轮最多停一次，不循环重启');
+  assert.equal(h.events.filter((e) => e === 'spawn:start').length, 1, '只重新拉起一次');
+  assert.ok(h.sleeps.includes(1000), 'shutdown 后留一秒给进程退出');
+  assert.equal(h.localCalls(), 1, '只读一次本机 /api/v1/status');
+});
+
+test('本机 API 只报 login=false 也算与 CLI 矛盾：同样 shutdown 后再 start', async (t) => {
+  const h = staleDaemonHarness(t, { localStatus: () => ({ configured: true, login: false }) });
+  assert.equal((await h.runner.start()).phase, 'connected');
+  h.markStale();
+  const s = await h.runner.start();
+  assert.equal(s.phase, 'connected');
+  assert.deepEqual(h.events.filter((e) => e === 'shutdown' || e === 'spawn:start'), ['shutdown', 'spawn:start']);
+});
+
+test('本机 API 与 CLI 一致 / 读不到 / 格式异常：一律继续 attach，不重启', async (t) => {
+  for (const localStatus of [
+    () => ({ configured: true, login: true }),
+    () => ({ configured: true }),
+    () => 'unreadable',
+    () => 'malformed',
+  ]) {
+    const h = staleDaemonHarness(t, { localStatus });
+    assert.equal((await h.runner.start()).phase, 'connected');
+    h.markStale();
+    const s = await h.runner.start();
+    assert.equal(s.phase, 'connected', `localStatus=${JSON.stringify(localStatus())} 时照常连上`);
+    assert.ok(!h.events.includes('shutdown'), `localStatus=${JSON.stringify(localStatus())} 不许重启`);
+    assert.ok(!h.events.includes('spawn:start'), `localStatus=${JSON.stringify(localStatus())} 继续复用`);
+    assert.equal(h.localCalls(), 1, '只读一次本机 API');
+  }
+});
+
+test('矛盾但 shutdown 后云端始终未认下：只停一次、有界等云端，不循环停起', async (t) => {
+  const h = staleDaemonHarness(t, { shutdownFixes: false });
+  assert.equal((await h.runner.start()).phase, 'connected');
+  h.markStale();
+  const s = await h.runner.start();
+  assert.equal(s.phase, 'error');
+  assert.equal(s.retryable, true, '仍交接线层退避重连');
+  assert.equal(h.events.filter((e) => e === 'shutdown').length, 1, '同一代只停一次');
+  assert.equal(h.events.filter((e) => e === 'spawn:start').length, 1, '只拉起一次，不循环');
+});
+
 test('断开：attach 来的客户端不是我们的子进程，走官方 shutdown 停掉', async (t) => {
   const disk = `client_id: ${OWN_IDENTITY.clientId}\ncloud_server_addr: ${OWN_IDENTITY.node}\n`;
   const { runner, events } = attachHarness(t, { disk });
@@ -1497,6 +1609,48 @@ test('等云端超时：透出 CLI 失败原文与端口占用提示，仍走退
   assert.ok(!calls.some((c) => c.startsWith('add ')), '没连上就不进建隧道那一步');
 });
 
+test('只有客户端日志写了失败原因时，云端超时提示要带出来，不再把人支去查端口（feedback 5836）', async (t) => {
+  // 现场：Windows 客户端的日志写「授权码校验失败、已过期」，而 status 那侧什么原文都没有。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zeronews-log-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* 临时目录清不掉不影响结果 */ } });
+  fs.mkdirSync(path.join(dir, 'logs'));
+  fs.writeFileSync(path.join(dir, 'logs', 'zeronews-client.log'), [
+    '2026-12-20 22:09:58 [INFO] cloud connect started',
+    '2026-12-20 22:10:01 [ERROR] 授权码校验失败、已过期，请重新生成授权码',
+  ].join('\n'));
+  const bin = path.join(dir, 'zeronews');
+  const runner = createZeroNewsRunner({
+    ensure: async () => ({ ok: true, path: bin }),
+    portOf: () => 49906,
+    fetchImpl: async (url) => {
+      const key = url.replace(/^https?:\/\/[^/]+/, '');
+      if (key === '/healthz') return { ok: true, json: async () => ({}) };
+      return { ok: false };
+    },
+    spawnImpl: () => ({ on() {}, unref() {} }),
+    runImpl: async (_bin, args) => {
+      if (args[0] === 'status') return { code: 0, stdout: JSON.stringify({ login: true, connected: false }), stderr: '' };
+      return { code: 0, stdout: '', stderr: '' };
+    },
+    sleepImpl: () => Promise.resolve(),
+  });
+  const s = await runner.start();
+  assert.equal(s.phase, 'error');
+  assert.equal(s.retryable, true, '日志只是补充原因，重试节奏不变');
+  assert.match(s.error, /授权码/, '日志里的失败原因要带进提示');
+  assert.match(s.error, /重新生成授权码/, '原因指向授权码过期就给重新生成这一步');
+  assert.match(s.error, /重置本机设置后粘新的再连/, '要说清重置后粘新授权码');
+  assert.match(s.error, /自动重试不会成功/, '别让人干等自动重试');
+  assert.doesNotMatch(s.error, /37271|另一个 ZeroNews/, '原因已明确时不再把人带去查端口');
+});
+
+test('变异证明：云端超时不再读客户端日志时，守卫必须转红', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'zeronews', 'runner.cjs'), 'utf8');
+  assert.match(source, /cloudTimeoutError\(lastStatusClue, clientLogReason\(binary\)\)/, '超时提示要把日志原因一起传进去');
+  const mutated = source.replace('cloudTimeoutError(lastStatusClue, clientLogReason(binary))', 'cloudTimeoutError(lastStatusClue)');
+  assert.doesNotMatch(mutated, /, clientLogReason\(binary\)\)/, '改回只读 status 原文后守卫必须转红');
+});
+
 test('3186e 回读为空且客户端已掉线：不判终态，retryable=true 走退避', async () => {
   const raw = 'create tunnel failed: tunnel count limit reached for this plan';
   let online = true;
@@ -1655,4 +1809,101 @@ test('用的是 /Applications 未登录副本（到不了 connected）时不写�
   assert.equal(s.phase, 'login', '这份没登录，停在待登录，到不了 connected');
   assert.match(s.error, /开始接入|登录/);
   assert.equal(fs.existsSync(env.marker), false, '连不上就不写标记，别把未登录副本钉死');
+});
+
+/**
+ * 公网入口真探的假体：本机 healthz / 落点都在，客户端也报 connected，只有公网那一拍由用例给。
+ * publicResults 按调用顺序取，取完停在最后一个值；null 表示这一拍「探不了」。
+ */
+function publicProbeHarness({ publicResults, publicDeadGrace = 3 } = {}) {
+  const probed = [];
+  let index = 0;
+  const fetchImpl = async (url) => {
+    const key = url.replace(/^https?:\/\/[^/]+/, '');
+    if (key === '/healthz') return { ok: true, json: async () => ({}) };
+    if (key === '/api/v1/endpoints') return { ok: true, json: async () => ({ data: { items: [{ type: 'HTTPS', domain: 'x.example.com', status: 'active', local_port: 18787 }] } }) };
+    return { ok: false };
+  };
+  const runImpl = async (_bin, args) => ({ code: 0, stdout: args[0] === 'status' ? runningStatus() : '', stderr: '' });
+  const runner = createZeroNewsRunner({
+    ensure: async () => ({ ok: true, path: '/x' }), portOf: () => 18787, fetchImpl, runImpl,
+    identityOf: () => OWN_IDENTITY,
+    spawnImpl: () => ({ on() {}, unref() {} }), sleepImpl: () => Promise.resolve(),
+    probePort: async () => true,
+    publicProbe: async (target) => {
+      probed.push(target);
+      const picked = Array.isArray(publicResults) && publicResults.length
+        ? publicResults[Math.min(index, publicResults.length - 1)] : true;
+      index += 1;
+      return picked;
+    },
+    publicDeadGrace,
+  });
+  return { runner, probed };
+}
+
+test('公网真探：连续 3 次打不通才判 public-dead，前两次仍报已连接', async () => {
+  const { runner, probed } = publicProbeHarness({ publicResults: [false, false, false] });
+  assert.equal((await runner.start()).phase, 'connected');
+  await runner.checkLocalAlive();
+  await runner.checkLocalAlive();
+  assert.equal(runner.status().phase, 'connected', '一次 DNS / 网络抖动不能把还能用的线路打掉');
+  assert.equal(runner.status().publicReachable, false, '状态里能看出刚探过、没通');
+  await runner.checkLocalAlive();
+  const after = runner.status();
+  assert.equal(after.phase, 'error');
+  assert.equal(after.errorReason, 'public-dead', '接线层据此安排有界重启');
+  assert.equal(after.retryable, true, '可以重启客户端再试，不是配额那类确定性失败');
+  assert.equal(after.url, '', '打不开的地址不能再当可用线路报出去');
+  assert.match(after.error, /公网地址 .*打不开/, '人话里说清是公网入口，不是客户端没起');
+  assert.deepEqual(probed, ['https://x.example.com', 'https://x.example.com', 'https://x.example.com'], '探的是隧道自己的公网地址');
+  await runner.checkLocalAlive();
+  assert.equal(probed.length, 3, '判死之后不再空探');
+});
+
+test('公网真探：通了就维持已连接，不触发判死', async () => {
+  const { runner, probed } = publicProbeHarness({ publicResults: [true] });
+  assert.equal((await runner.start()).phase, 'connected');
+  await runner.checkLocalAlive();
+  const after = runner.status();
+  assert.equal(after.phase, 'connected');
+  assert.equal(after.publicReachable, true);
+  assert.equal(after.errorReason, '');
+  assert.equal(probed.length, 1);
+});
+
+test('公网真探：探不了（null）当不知道，不累计失败也不误判', async () => {
+  const { runner } = publicProbeHarness({ publicResults: [null], publicDeadGrace: 2 });
+  assert.equal((await runner.start()).phase, 'connected');
+  for (let i = 0; i < 5; i += 1) await runner.checkLocalAlive();
+  assert.equal(runner.status().phase, 'connected');
+  assert.equal(runner.status().publicReachable, null, '没有结论就保持未知');
+});
+
+test('公网真探：连续超时 / 传输异常（null）不判 public-dead，明确拒绝仍按宽限判死', async () => {
+  const { runner } = publicProbeHarness({ publicResults: [null, null, null, null, false, false, false] });
+  assert.equal((await runner.start()).phase, 'connected');
+  for (let i = 0; i < 4; i += 1) await runner.checkLocalAlive();
+  const afterNulls = runner.status();
+  assert.equal(afterNulls.phase, 'connected', '上传占满隧道时连续 4 拍探不了也不能把客户端停掉');
+  assert.equal(afterNulls.url, 'https://x.example.com', '地址继续留着，不撤址');
+  assert.equal(afterNulls.publicReachable, null);
+  assert.equal(afterNulls.errorReason, '');
+  await runner.checkLocalAlive();
+  await runner.checkLocalAlive();
+  assert.equal(runner.status().phase, 'connected', 'null 不占 publicFailStreak，前两次明确失败仍不判死');
+  await runner.checkLocalAlive();
+  const dead = runner.status();
+  assert.equal(dead.phase, 'error');
+  assert.equal(dead.errorReason, 'public-dead', '明确打不通累计满 3 次才交接线层有界重启');
+  assert.equal(dead.url, '');
+});
+
+test('变异证明：体检里真的拨公网入口，判死打 public-dead 而不是继续报已连接', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'zeronews', 'runner.cjs'), 'utf8');
+  assert.match(source, /await probePublicEntry\(gen\)/, '体检必须真去探公网入口');
+  assert.match(source, /errorReason = 'public-dead'/, '公网入口不通要打可识别的 reason');
+  assert.match(source, /publicFailStreak < publicGrace/, '要按连续失败阈值判死，不是一次就打掉');
+  const stripped = source.split('await probePublicEntry(gen);').join('');
+  assert.doesNotMatch(stripped, /await probePublicEntry\(gen\)/, '抹掉探测那行守卫必须转红');
 });

@@ -19,7 +19,7 @@
 
 手机已经把地域、线路、计费、时长、带宽写进 `setup-state`，并把 `step` 推到 8。你接手后：
 
-- 按量付费：每 5 秒 `GET /api/relay/agent/setup-balance` 查一次余额；不足 100 元就让用户打开阿里云 App →「我的」→「费用成本」充值，够了自动继续，不要让用户回来点按钮。
+- 抢占式：每 5 秒 `GET /api/relay/agent/setup-balance` 查一次余额；不足 100 元就让用户打开阿里云 App →「我的」→「费用成本」充值，够了自动继续，不要让用户回来点按钮。
 - 包年包月：下单后用 `{action:"order"}` 停在等待付款，让用户打开阿里云 App →「我的」→「订单管理」付款；部署口每 5 秒（2 分钟后 15 秒）自己轮询，检测到已付自动继续。
 
 用户在手机上，不需要回到电脑，也不要在对话里索要密码或验证码。
@@ -47,7 +47,7 @@
 - `POST /api/relay/agent/setup-deploy` body `{"action":"notify","notice":"..."}`：网页失败时会调用；它把 notice 留在状态里，有会话 ID 时补一条消息给你。独立的 `/api/relay/agent/setup-notify-v2` 与旧口只作兼容。
 - `GET /api/relay/agent/aliyun-oauth`：主账号浏览器授权的进度，status 为 idle/starting/awaiting-auth/done/error，signInUrl 是授权链接（只读，别转述给用户之外的任何人），detail 是脱敏后的原因。`POST` body `{action:"start"}` 启动、`{action:"reset"}` 重置、`{action:"callback", callbackUrl}` 把无浏览器宿主上拿到的回调地址交回本机。授权走 CLI 默认浏览器模式：本机拉起 `aliyun configure --mode OAuth`，按 CLI 的提示逐阶段喂 stdin（站点、地域、语言），本机打开授权链接、CLI 自己完成令牌交换并写凭证；用户只需在浏览器登录点同意，不用复制任何链接。浏览器没弹出时，页面上的「重新打开授权页」可以再打开一次。没有图形浏览器的机器（NAS、远程主机）：授权页在哪台设备打开都行，同意后浏览器地址栏会落在 `http://127.0.0.1:12345/...`，把这条地址粘回第 4 步的输入框（等价于 `{action:"callback", callbackUrl}`），宿主自己请求一次把回调交给本机 CLI；只接受本机回环 12345 端口，授权码不进状态和日志。也可以让对方在另一台电脑上开 SSH 端口转发到本机 12345 再点授权页。主账号登录必须本人操作，别索要账号密码、验证码或凭证。若报「未被授权 / You are not allowed」，是这个阿里云账号还没装官方 CLI OAuth 应用：让主账号到 RAM 控制台 → 集成管理 → 第三方应用 → 安装官方应用 → official-cli，再回来点重新授权；每账号只需一次。GET 若发现进程已死、心跳过期，会把陈旧的 starting/awaiting 转成 error，页面据此给「重新授权」。
 - `GET /api/relay/agent/setup-prepare`：本机环境预取状态（CLI 与系统镜像）。`POST` 同一路径是重试；这是后台准备，失败不要为此调用部署口。
-- `GET /api/relay/agent/setup-permissions?region=<region>`：七个产品的只读权限自检（含 CDT 公网流量是否开通），授权完成后进入权限检查页时自动调用；失败时页面按产品给控制台入口，用户处理完可原地重新检查，不用退流程。CDT 没开通时，让用户到 CDT 控制台把「升级状态」里未升级的子项勾选后点「一键升级」，EIP 的 CDT 免费流量才会生效。
+- `GET /api/relay/agent/setup-permissions?region=<region>`：七个产品的只读权限自检（含 CDT 公网流量是否开通），授权完成后进入权限检查页时自动调用；失败时页面按产品给控制台入口，用户处理完可原地重新检查，不用退流程。CDT、OSS 都是账号级服务开通，必须主账号本人操作、子账号代办不了：CDT 从 `cdt.console.aliyun.com/overview` 的「升级总览」→「未升级至CDT产品」→「升级为CDT」，弹窗默认 5 项全选后点「确定」；OSS 在 OSS 控制台点「立即开通」，跳到 ¥0.00 订单确认页后再点「立即购买」，刚开通时状态可能短暂未刷新，回权限页点「我已开通，重新检查」。EIP 的 CDT 免费流量才会生效。
 - `dsh_feedback` 工具：流程结束后用它向反馈系统提交问题，见最后一节。
 
 本机端口从 `GET /api/relay/status` 的 `localPort` 取；本机基址就是 `http://127.0.0.1:<localPort>`。例如 `curl -s http://127.0.0.1:<localPort>/api/relay/agent/setup-deploy`。只读状态也可以直接读文件，写状态、继续步骤必须走上面的 HTTP 口。`action:complete` 的 step 只能是 `precheck`、`image`、`instance`、`network`、`frps`、`writeback`，按状态里的步骤 id 填。
@@ -58,19 +58,19 @@
 
 固定参数：规格 `ecs.t6-c4m1.large`，系统盘 `cloud_essd/PL0/1GiB`，端口 22、7000、51887，frp 0.72.0。地域、计费、时长从 setup 状态读。下面六条和 `action:complete` 的 step id 一一对应，别把安全组单列成一步。
 
-1. precheck：查库存、准备密钥、建安全组并一次放行 `1/65535/tcp`（旧服务器由设备接入时补开全端口），不按端口逐个补。
+1. precheck：查库存、准备密钥、建安全组，并按实际端口逐条放行 `22/22`、`7000/7000`、`51887/51887`，不再一次开 `1/65535`。
 2. image：只复用状态里记录过的那个镜像；账号里别的自定义镜像不要碰。没有记录就下载 Alpine 官方 cloud qcow2（`https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.24/releases/cloud/alpine-3.24.3-x86_64-cloudinit-r0.qcow2`，sha512 在脚本里），上传 OSS 后导入。若 `oss mb` 报 403 `UserDisable`，是账号还没开通 OSS 服务，让主账号到 OSS 控制台开通后再试，这是账号级服务开通，授权给的权限再大也替代不了。导入靠服务角色 `AliyunECSImageImportDefaultRole` 读 OSS，脚本会自动建并挂 `AliyunECSImageImportRolePolicy`；建角色失败就把错误码说清楚，别把权限问题当成网络问题。
-3. instance：账号在该地域还没有 VPC 时，脚本会先创建默认 VPC（自动带路由器和路由表）；默认 VPC 的 /12 网段也能派生 /24 交换机。现有交换机都不在支持该规格与 cloud_essd 的可用区时，脚本会在有货可用区新建一个，不用你去控制台。按量付费直接建；包年包月用 `AutoPay=false` 创建未支付订单，状态变 `awaiting-payment`。检测到付款后脚本自动继续往下跑，不用回来点按钮。
+3. instance：账号在该地域还没有 VPC 时，脚本会先创建默认 VPC（自动带路由器和路由表）；默认 VPC 的 /12 网段也能派生 /24 交换机。现有交换机都不在支持该规格与 cloud_essd 的可用区时，脚本会在有货可用区新建一个，不用你去控制台。抢占式按 `SpotAsPriceGo` 自动出价、`SpotDuration=1`（保证 1 小时不被回收）直接建；阿里云可能提前 5 分钟通知后回收实例，回收后隧道会断，用户要长期稳定就改选包年包月。包年包月用 `AutoPay=false` 创建未支付订单，状态变 `awaiting-payment`。检测到付款后脚本自动继续往下跑，不用回来点按钮。
 4. network：申请按流量计费 EIP，绑到实例。
-5. frps：脚本用本机私钥 SSH 进去安装。官方镜像登录用户是 `alpine`，不是 root；提权用 `doas -n`，没有 sudo；服务管理是 OpenRC（`rc-update add`、`rc-service`），不是 systemd。若用的是用户自己配过的 systemd 镜像，才用 `systemctl`。服务起来后脚本会从公网连 7000 核验。
+5. frps：脚本用本机私钥 SSH 进去安装。官方镜像登录用户是 `alpine`，不是 root；提权用 `doas -n`，没有 sudo；服务管理是 OpenRC（`rc-update add`、`rc-service`），不是 systemd。一键搭建只认它自己导入的这套 Alpine 镜像；用户自建的其它系统镜像（含 systemd 镜像）不在支持范围，要在那上面用 frp 走面板的「导入 FRP 配置」。服务起来后脚本会从公网连 7000 核验。Windows 上 Defender / 电脑管家 / 360 常把 frp 的二进制按内容判成黑客工具或风险程序（frps 归档被判 HackTool、frpc.exe 被判 PUA），表现是「读不出安装包」或「权限被拒」；让用户把本机部署目录与 frpc 缓存目录（`~/.dsh/mobile-deploy-frp`、`~/.dsh/frpc`）整目录加进信任/排除项，需要管理员权限，加过的排除一般会一直有效。
 6. writeback：生成 token，写本机 `frpc.toml`，调用本机控制面 `POST /api/relay/agent/frp` 导入配置（不再依赖发布包外的 `scripts/agent-network.mjs`），再请求 `http://<公网 IP>:51887/api/mobile/v1/health`，要拿到 `ok:true` 且 `service` 为 `dsh-mobile-plugin`。
 
 ## 给其他设备接入
 
 - 页面「我的网络」里生成设备配置：`POST /api/relay/agent/setup-frpc`。读本机 `serverIp` 与 frp token，端口在已有端口后顺延。
 - 生成前会用部署私钥 SSH 登一下服务器确认它还在（裸 TCP 探测不可信：本机代理会把任意地址的 connect 都接住，服务器释放后照样"连得上"）；登不上时接口回 `code: "server-unreachable"`。连接超时先说本机网络：公司网/校园网/运营商常拦出站 22，可换网络重试，或在这台主机的 SSH 配置里指定备用端口；认证或主机密钥失败才查服务器侧（密钥、安全组），别急着去另一台设备上折腾。
-- 生成时会把安全组一次开到 `1/65535`，旧服务器顺带修好；全开失败才只放行单个端口，仍失败会回 `warning`，按提示手动放行。
-- 装好后检测：`GET /api/relay/agent/setup-frpc-check?port=<远程端口>`。端口能连上、健康接口还回 `ok:true` 才算真的通了。
+- 生成时会按这台设备的实际端口放行（如 `51888/51888`），老服务器、新服务器一视同仁；重复放行按成功处理，放行失败会回 `warning`，按提示手动放行。
+- 装好后检测：`GET /api/relay/agent/setup-frpc-check?port=<远程端口>`。端口能连上、健康接口还回 `ok:true` 才算真的通了。该接口只测设备实际远程端口，勿用备用端口调用，否则会覆盖最后一次设备检测结论。
 - 那台设备上的导入方式：DSH 控制台 → 网络配置 → FRP → 导入（接口 `POST /api/relay/frp/import`），插件会把 `localPort` 对齐到真实监听端口。
 - 主账号授权的凭证由阿里云 CLI 自动续期，不用手动维护、也没有临时子账号要删；先给所有设备生成配置，后面要加设备或重配直接用同一份授权。
 - 连不通的常见原因：frpc 没启动、`serverAddr`/token 不一致、安全组或那台设备的防火墙拦了端口、那台设备的 DSH 面板没监听 51887。
@@ -88,15 +88,15 @@
    - 报「没有可用的 VPC」或默认 VPC 一直 Pending → 先确认脚本已走 `CreateDefaultVpc`；新账号会自动建默认 VPC（/12 也能派生 /24 交换机）。仍失败就按错误里的 RegionId 去 VPC 控制台看默认 VPC 状态，别让用户先去手动建网络。
    - 报「frps 已启动，但公网 7000 端口连不通」→ 不要只说「检查安全组」：并列排查两处，一是确认 22、7000、51887 三个端口都在本轮建的专用安全组入站规则里（脚本只动专用组，不动用户原有的组），缺哪条就按脚本写法补一条 `aliyun ecs AuthorizeSecurityGroup --RegionId <region> --SecurityGroupId <sgId> --IpProtocol tcp --PortRange <port>/<port> --SourceCidrIp 0.0.0.0/0 --profile opc-test`，port 依次是 22、7000、51887，重复报 Duplicate 当成功，再重试部署口；二是本机/当前网络可能按目的端口拦截出站 7000（外部多节点能连到 7000、同机到同一 ECS 的 443/8443/80/22 正常时尤其像这种），可换网络重试，或把 frps bindPort 换成已验证可达的端口（如 443）后重配写回，不要继续只盯着安全组。
    - `Forbidden.RAM` + EIP → 当前账号缺 `AliyunEIPFullAccess`；`NoSetRoletoECSServiceAccount` → 缺建服务角色的权限或角色没建；`OperationDenied.NoStock` → 换地域或可用区；`InvalidSystemDiskSize.ValueNotSupported` → 漏 `SystemDisk.PerformanceLevel=PL0`；SSH 登录失败 → 用户不是 `alpine` 或公钥没注入；`rc-service` 不存在 → 镜像是 systemd，不是 OpenRC。
-3. 下面这些**你自己修，不要让用户动手**：重装/补装 CLI、重新下载镜像并导入、重装 frps、放行/全开安全组、重建安全组、写回 frpc 配置、调 `POST /api/relay/frp/import`。照 `lib/agent/setup-deploy.js` 和 `setup-deploy-server.js` 里已有的 aliyun / ssh 命令做，CLI profile 固定 `opc-test`，不要发明命令；写回插件调本机控制面 `POST /api/relay/agent/frp`，不再用发布包外的独立脚本（旧教程里的 agent-network.mjs frp-import 已废弃）。修完带 `Content-Type: application/json`、body `{}` 调 `POST /api/relay/agent/setup-deploy` 继续同一脚本。需要用户去控制台处理的，只说要他做什么，不索要密码或验证码。
+3. 下面这些**你自己修，不要让用户动手**：重装/补装 CLI、重新下载镜像并导入、重装 frps、按端口放行安全组、重建安全组、写回 frpc 配置、调 `POST /api/relay/frp/import`。照 `lib/agent/setup-deploy.js` 和 `setup-deploy-server.js` 里已有的 aliyun / ssh 命令做，CLI profile 固定 `opc-test`，不要发明命令；写回插件调本机控制面 `POST /api/relay/agent/frp`，不再用发布包外的独立脚本（旧教程里的 agent-network.mjs frp-import 已废弃）。修完带 `Content-Type: application/json`、body `{}` 调 `POST /api/relay/agent/setup-deploy` 继续同一脚本。需要用户去控制台处理的，只说要他做什么，不索要密码或验证码。
 4. 只能你手工补完时，先把那一步自己验过（frps 用 `rc-service frps status` 和公网 7000 端口，写回用健康接口），再调用 `action:complete` 标记，然后继续把后面的步骤跑到健康接口通过。不要只说「已经好了」就把页面丢在那儿；也不要拿 `action:complete` 跳过没验证的步骤。
 5. 修的过程中不要把 AccessKey、Secret、token、私钥、服务器公网 IP、订单号写进对话、反馈或状态说明。错误码和现象可以说。
 
 ## 收尾：总结 → 反馈 → 停
 
-流程结束（跑通、修好、没修好、卡住都一样）按这个顺序收尾：
+流程结束（跑通、修好、没修好、卡住都一样）按这个顺序收尾。**唯一不用发反馈的情形：用户自己主动中止、而且全程没有出现过失败或卡住**（比如改口不需要了、先不做了）——那时只回一句进程已停，不要把一条「没有问题」的工单丢进人工队列：
 
-1. 先给用户一句简短总结。跑通了要说清公网入口和隧道已经通。线路是靠心跳自动下发到手机 App 的，不要让用户重新扫码绑定——完成页没有二维码、也没有这句话，引导页全程也不出二维码；只有 App 没自动出现这条线路时才让它重启一下 App。没跑通就照实说卡在哪一步、需要他做什么，不写「已修好」。
+1. 先给用户一句简短总结。跑通了要说清公网入口和隧道已经通。已经配对过的手机线路是靠心跳自动下发的，不要让用户重新扫码绑定——完成页没有二维码，引导页全程也不出二维码；只有 App 没自动出现这条线路时才让它重启一下 App。第一次配对、还没在 App 里绑过这台电脑的手机，要等隧道就绪后回 App 点「重新扫」，扫面板最新一批二维码（刚出码时可能还没带上 FRP 线路）。如果手机已经扫了旧码、报「只给局域网地址」，让它在失败页点「重新扫」而不是「再试一次」，等电脑隧道起来再扫最新码；失败页会在电脑线路变化时提示重新扫。没跑通就照实说卡在哪一步、需要他做什么，不写「已修好」。
 2. 再用 `dsh_feedback` 工具 `submit` 一条脱敏反馈，成功和失败同级、都要回。这是用户真实花钱走完的一次搭建，不是连通性测试或自动探测，可以进人工反馈队列；只有纯探测才不该发（那是工具契约里唯一禁止 submit 的情形）：
    - 正常跑完：写「按一键搭建流程走完了，没有问题」。
    - 遇到并修掉问题：写清现象、失败步骤、错误码、你是怎么修的、还有哪里不确定。

@@ -1,3 +1,5 @@
+// 本次改动：钉住异步 spawn 失败的人话提示不被随后的 close 覆盖，退出码只追加；普通退出码仍按原样。
+// 本次改动：钉住 frpc 启动即退且无输出时只换一次同目录备用名，不重新下载、不无限复制。
 // 2026-11-30：需求变为不接外部组件老形状，老 INI / 下划线字段改断言为拒绝并提示换格式。
 // FRP 真实端口等待与运行跟随、JSON 配置、有限重试及主动停止取消回归。
 // 2026-12-04：反馈 #72 —— 钉住域名型代理上报地址转 https 域名，且 TCP 线路不受影响。
@@ -6,6 +8,8 @@
 // 2026-12-18：反馈 4962 —— 钉住晚连通后的慢速补发现；反馈 4955/4957 —— 权限/找不到两档要点名杀软并给排除项动作。
 // 2026-12-18：多代理配置下按代理名 / local_addr 认领插件自己那条，别把用户手加的其它服务报成 FRP 线路。
 // 2026-12-20：反馈 5647 —— 钉住 close 收到被杀特征码时 status.error 带安全软件加信任/排除项提示，普通退出码不带。
+// 2026-12-20：反馈 5794/5795 —— 钉住启动前接管残留 frpc：有 pid 记录先结束再启动，占着端口又无可结束进程时拒绝启动且不落重试。
+// 2026-12-25：钉住管理接口自有代理的代理级 status/error（start error / port unavailable）透传到页面写回报错。
 'use strict';
 
 // 2026-11-19：补一条断言——启动同步抛 UNKNOWN 时要翻译成能照着排查的提示，而不是原始 errno。
@@ -25,7 +29,8 @@ const test = require('node:test');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
 
-const { createFrpcRunner, alignLocalPort, withAdminPort, ownProxyOf, pickRemote } = require('../lib/frpc/runner.cjs');
+const { createFrpcRunner: createRunner, alignLocalPort, withAdminPort, ownProxyOf, pickRemote } = require('../lib/frpc/runner.cjs');
+const { alternateBinaryPath } = require('../lib/frpc/provision.cjs');
 
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'frpc-runner-'));
@@ -48,6 +53,25 @@ function fakeChild() {
     kill() { return true; },
     on(event, cb) { handlers[event] = cb; },
     emit(event, ...args) { if (handlers[event]) handlers[event](...args); },
+  };
+}
+
+// 测试默认不联网：探管理口一律按「端口空着」处理；要管理接口的用例如常注入 fetchImpl。
+function createFrpcRunner(options = {}) {
+  return createRunner({
+    fetchImpl: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1'); },
+    ...options,
+  });
+}
+
+/**
+ * 假管理接口：探端口那一次按连接被拒处理（管理口空着），发现地址照常回。
+ * 探端口和发现读同一个地址，靠 runner 传的 probe 标记区分，和真实情况一致。
+ */
+function adminFetch(respond) {
+  return async (...args) => {
+    if (args[1] && args[1].probe) throw new Error('connect ECONNREFUSED 127.0.0.1');
+    return respond(...args);
   };
 }
 
@@ -84,6 +108,7 @@ async function portFollowContract(create = createFrpcRunner) {
   const runner = create({ root: tempDir(), portOf: () => port,
     fsImpl: { ...fs, writeFileSync(...args) { writes += 1; return fs.writeFileSync(...args); } },
     ensure: async () => ({ ok: true, path: '/fake/frpc' }),
+    fetchImpl: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1'); },
     spawnImpl: () => { const child = fakeChild(); child.kill = () => { kills += 1; }; children.push(child); return child; },
   });
   const file = runner.saveConfig(CONFIG);
@@ -205,16 +230,18 @@ test('多代理配置：管理接口按代理名认领插件自己那条，不�
 });
 
 test('读管理接口：多代理配置下写回状态的也是插件自己那条', async () => {
+  const admin = adminFetch(async () => ({
+    ok: true,
+    json: async () => ({
+      http: [{ name: 'nas', local_addr: '127.0.0.1:5000', remote_addr: 'nas.example.com:1111', status: 'start error', error: 'port unavailable' }],
+      tcp: [{ name: 'dsh', local_addr: '127.0.0.1:49906', remote_addr: '103.40.14.14:51543', status: 'running' }],
+    }),
+  }));
   const runner = createFrpcRunner({
     root: tempDir(), portOf: () => 49906,
-    ensure: async () => ({ ok: true, path: '/x' }), spawnImpl: () => fakeChild(),
-    fetchImpl: async () => ({
-      ok: true,
-      json: async () => ({
-        http: [{ name: 'nas', local_addr: '127.0.0.1:5000', remote_addr: 'nas.example.com:1111' }],
-        tcp: [{ name: 'dsh', local_addr: '127.0.0.1:49906', remote_addr: '103.40.14.14:51543' }],
-      }),
-    }),
+    ensure: async () => ({ ok: true, path: '/x' }),
+    spawnImpl: () => fakeChild(),
+    fetchImpl: admin,
   });
   runner.saveConfig(TWO_PROXY_TOML);
   const published = [];
@@ -223,7 +250,52 @@ test('读管理接口：多代理配置下写回状态的也是插件自己那�
   const addr = await runner.discoverRemoteAddress(2000);
   assert.equal(addr, '103.40.14.14:51543', '报给手机/配对码的必须是插件自己那条');
   assert.equal(runner.status().remoteAddress, '103.40.14.14:51543');
+  assert.equal(runner.status().error, '', '别人代理的代理级错误不能算到这条线路上');
   assert.deepEqual(published, ['103.40.14.14:51543'], '写回状态层的也只能是自己那条');
+  await runner.clear();
+});
+
+test('自有代理报 start error / port unavailable：透传进 status().error，页面报错带出原因不再落「没有给出原因」', async () => {
+  const payload = {
+    tcp: [
+      { name: 'dsh', local_addr: '127.0.0.1:49906', remote_addr: '', status: 'start error', error: 'port unavailable' },
+    ],
+  };
+  const admin = adminFetch(async () => ({ ok: true, json: async () => payload }));
+  const runner = createFrpcRunner({
+    root: tempDir(), portOf: () => 49906,
+    ensure: async () => ({ ok: true, path: '/x' }),
+    spawnImpl: () => fakeChild(),
+    fetchImpl: admin,
+  });
+  runner.saveConfig(TWO_PROXY_TOML);
+  await runner.start();
+  const addr = await runner.discoverRemoteAddress(2000);
+  const frp = runner.status();
+
+  assert.equal(addr, '', '自有代理起不来时不能把别人的地址写成这条线路');
+  assert.equal(frp.running, true, 'frpc 进程仍在跑');
+  assert.match(frp.error, /start error/, '带出代理级 status');
+  assert.match(frp.error, /port unavailable/, '带出代理级 error 原文');
+
+  const { waitFrpLinked } = await import('../lib/agent/setup-deploy-server.js');
+  await assert.rejects(
+    waitFrpLinked('127.0.0.1', 58782, '192.0.2.10', {
+      attempts: 2,
+      interval: 1,
+      pause: async () => {},
+      fetchImpl: async (url) => {
+        if (String(url).includes('/api/relay/status')) return { ok: true, json: async () => ({ frp }) };
+        throw new Error('health timeout');
+      },
+    }),
+    (error) => {
+      assert.match(error.message, /port unavailable/, '页面报错要带出代理级原因');
+      assert.match(error.message, /附注（原始状态）/, '原始状态附注仍在');
+      assert.doesNotMatch(error.message, /没有给出原因/, '不能再落「没有给出原因」');
+      return true;
+    },
+  );
   await runner.clear();
 });
 
@@ -271,6 +343,7 @@ async function closeExitError(code, create = createFrpcRunner) {
     root: tempDir(),
     portOf: () => 49906,
     ensure: async () => ({ ok: true, path: 'C:\\Users\\x\\.dsh\\frpc\\frpc.exe' }),
+    fetchImpl: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1'); },
     spawnImpl: () => child,
   });
   runner.saveConfig(CONFIG);
@@ -308,6 +381,151 @@ test('变异：去掉被杀特征码映射后，close 提示断言必须红', as
       assert.match(error, /安全软件|信任|排除/, `${code}：去掉映射后不该再带提示`);
     }
   })(), (err) => err instanceof assert.AssertionError);
+});
+
+/** 进程起来后先报异步 spawn 失败（如 EACCES），再收到 close；返回最终 status.error。 */
+async function asyncSpawnFailureError(create = createFrpcRunner) {
+  const child = fakeChild();
+  const runner = create({
+    root: tempDir(),
+    portOf: () => 49906,
+    ensure: async () => ({ ok: true, path: 'C:\\Users\\x\\.dsh\\frpc\\frpc.exe' }),
+    spawnImpl: () => child,
+  });
+  runner.saveConfig(CONFIG);
+  await runner.start();
+  try {
+    const err = new Error('spawn EACCES');
+    err.code = 'EACCES';
+    child.emit('error', err);
+    child.stderr.emit('data', 'CreateProcess failed: Access is denied\n');
+    child.emit('close', 1, null);
+    return runner.status().error;
+  } finally { await runner.clear(); }
+}
+
+async function asyncSpawnFailureContract(create = createFrpcRunner) {
+  const error = await asyncSpawnFailureError(create);
+  assert.match(error, /杀软|安全软件/, '要点名可能被安全软件拦下');
+  assert.match(error, /信任|排除/, '要给出加信任/排除项的动作');
+  assert.match(error, /管理员/, '要说明加排除项需要管理员权限');
+  assert.match(error, /code=1/, '退出码要附在提示之后');
+}
+
+test('异步 spawn 失败：close 不能把加信任/排除项提示盖成一行退出码', async () => {
+  await asyncSpawnFailureContract();
+});
+
+test('普通退出码沿用原退出文案，不带安全软件提示', async () => {
+  const error = await closeExitError(1);
+  assert.match(error, /^frpc 已退出（code=1）/, '普通退出码保持原有文案');
+  assert.doesNotMatch(error, /安全软件|信任|排除/, '普通退出码不该带安全软件提示');
+});
+
+test('变异：close 直接覆盖异步 spawn 失败提示时，断言必须红', async () => {
+  const broken = runnerFactory((source) => {
+    const needle = '      if (spawnFailure) {';
+    assert.ok(source.includes(needle), '变异点必须命中当前实现');
+    return source.replace(needle, '      if (false) {');
+  });
+  await assert.rejects(asyncSpawnFailureContract(broken), (err) => err instanceof assert.AssertionError);
+});
+
+/**
+ * 缓存里的 frpc 一启动就退、两路都没有输出：应复制成同目录备用名再试一次，
+ * 仍失败时把退出码、两路输出与两条路径写进状态，并按原退避继续；全程不重新下载。
+ */
+async function healContract(create = createFrpcRunner) {
+  const root = tempDir();
+  const cacheDir = path.join(root, 'cache');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const bin = path.join(cacheDir, 'frpc');
+  fs.writeFileSync(bin, 'FRPC-BYTES');
+  const alt = alternateBinaryPath(bin);
+  const clock = retryClock();
+  const spawns = [];
+  const logs = [];
+  let ensures = 0;
+  const runner = create({ root: tempDir(), portOf: () => 18787, ...clock,
+    log: (...args) => logs.push(args.join(' ')),
+    ensure: async () => { ensures += 1; return { ok: true, path: bin, source: 'cache' }; },
+    fetchImpl: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1'); },
+    spawnImpl: (binPath) => { const child = fakeChild(); spawns.push({ path: binPath, child }); return child; },
+  });
+  runner.saveConfig(CONFIG);
+  await runner.start();
+  assert.equal(spawns.length, 1, '正常缓存命中只起原路径');
+  assert.equal(spawns[0].path, bin);
+  assert.equal(fs.existsSync(alt), false, '没失败就不该生成备用名');
+  // 启动即退：frpc 既没写 stdout 也没写 stderr，code=-1（反馈 5752）。
+  spawns[0].child.emit('close', -1, null);
+  assert.equal(spawns.length, 2, '启动即退要换备用路径重试一次');
+  assert.equal(spawns[1].path, alt);
+  assert.equal(fs.readFileSync(alt, 'utf8'), 'FRPC-BYTES', '备用名必须是同一份已落盘字节');
+  assert.equal(ensures, 1, '自愈只复制，不重新下载');
+  assert.equal(runner.status().running, true);
+  // 备用名也失败：不再复制、不再起第三个进程，状态与日志写清两条路径。
+  spawns[1].child.emit('close', -1, null);
+  assert.equal(spawns.length, 2, '备用名也失败时不许无限复制');
+  const st = runner.status();
+  assert.equal(st.running, false);
+  assert.equal(st.exitCode, -1);
+  assert.match(st.error, /code=-1/);
+  assert.ok(st.error.includes(bin) && st.error.includes(alt), '状态要写清两条路径');
+  assert.equal(st.alternateBinaryPath, alt);
+  assert.ok(logs.some((line) => line.includes(bin) && line.includes(alt)), '换路径与最终失败要留日志');
+  assert.equal([...clock.timers.values()][0].ms, 1000, '按原退避继续');
+  await clock.tick();
+  assert.equal(spawns.length, 3, '退避到点照旧走原路径');
+  spawns[2].child.emit('close', -1, null);
+  assert.equal(spawns.length, 3, '同一失败只换一次，不再复制第二份');
+  assert.equal(fs.existsSync(alternateBinaryPath(alt)), false, '不允许叠出 frpc-alt-alt');
+  await runner.clear();
+  assert.deepEqual(fs.readdirSync(cacheDir).sort(), ['frpc', 'frpc-alt'], '缓存目录只多一个固定备用名');
+}
+
+test('反馈 5752：缓存 frpc 启动即退且无输出，换同目录备用名重试一次，失败如实报两条路径', async () => {
+  await healContract();
+});
+
+test('frpc 自己说了原因或正常退出：不当作按映像名拦截，不换路径', async () => {
+  for (const [label, fire] of [
+    ['stdout 有原因', (child) => { child.stdout.emit('data', 'token in login does not match\n'); child.emit('close', 1, null); }],
+    ['stderr 有原因', (child) => { child.stderr.emit('data', 'dial tcp: connection refused\n'); child.emit('close', -1, null); }],
+    ['正常退出', (child) => { child.emit('close', 0, null); }],
+  ]) {
+    const root = tempDir();
+    const bin = path.join(root, 'frpc');
+    fs.writeFileSync(bin, 'FRPC-BYTES');
+    const spawns = [];
+    const runner = createFrpcRunner({ root: tempDir(), portOf: () => 18787, log: () => {},
+      ensure: async () => ({ ok: true, path: bin }),
+      spawnImpl: (binPath) => { const child = fakeChild(); spawns.push({ path: binPath, child }); return child; },
+    });
+    runner.saveConfig(CONFIG);
+    await runner.start();
+    fire(spawns[0].child);
+    assert.equal(spawns.length, 1, `${label}：不该换备用路径`);
+    assert.equal(fs.existsSync(alternateBinaryPath(bin)), false, `${label}：不该复制备用名`);
+    await runner.clear();
+  }
+});
+
+test('变异：去掉启动即退自愈后，换备用名断言必须红', async () => {
+  const broken = runnerFactory((source) => source.replace(
+    'if (shouldSwapBinary(code, tail, binPath)) {',
+    'if (false && shouldSwapBinary(code, tail, binPath)) {',
+  ));
+  await assert.rejects(healContract(broken), (err) => err instanceof assert.AssertionError);
+});
+
+test('变异：去掉「备用名不再换」判据后，无限复制断言必须红', async () => {
+  const needle = 'if (!binPath || binPath === alternateBinary) return false;';
+  const broken = runnerFactory((source) => {
+    assert.ok(source.includes(needle), '变异点必须命中当前实现');
+    return source.replace(needle, '');
+  });
+  await assert.rejects(healContract(broken), (err) => err instanceof assert.AssertionError);
 });
 
 test('退出原因取自 stdout：只收 stderr 或太早拼文案都会让这条变红', async () => {
@@ -405,6 +623,7 @@ async function blockedSpawnContract(create = createFrpcRunner) {
       root: tempDir(),
       portOf: () => 49906,
       ensure: async () => ({ ok: true, path: 'C:\\Users\\x\\.dsh\\frpc\\frpc.exe' }),
+      fetchImpl: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1'); },
       spawnImpl: () => { throw err; },
     });
     runner.saveConfig(CONFIG);
@@ -423,7 +642,7 @@ test('spawn EACCES/EPERM/ENOENT：说清可能被杀软拦下，并给出加信�
 
 test('变异：权限被拒只说「安全策略拦截」时，新断言必须红', async () => {
   const broken = runnerFactory((source) => {
-    const needle = '可能被杀软 / Windows Defender 判为风险程序拦下，请到安全软件里把该文件加信任 / 排除项（需要管理员权限），再重试。';
+    const needle = '可能被杀软（如 Windows Defender、腾讯电脑管家、360 安全卫士）判为风险程序拦下，请到安全软件里把该文件加信任 / 排除项（需要管理员权限），再重试。';
     assert.ok(source.includes(needle), '变异点必须命中当前实现');
     return source.replace(needle, '请检查这个文件是否被禁止执行或被安全策略拦截。');
   });
@@ -441,8 +660,8 @@ test('withAdminPort 在 [[proxies]] 前补本机管理接口，已有就不动',
 test('discoverRemoteAddress 从管理接口读出服务端分配的公网地址', async () => {
   const root = tempDir();
   const child = fakeChild();
-  const fetchImpl = async () => ({ ok: true, json: async () => ({ tcp: [{ name: 'x', status: 'running', remote_addr: '103.40.14.14:51543' }] }) });
-  const runner = createFrpcRunner({ root, portOf: () => 49906, ensure: async () => ({ ok: true, path: '/x' }), spawnImpl: () => child, fetchImpl });
+  const admin = adminFetch(async () => ({ ok: true, json: async () => ({ tcp: [{ name: 'x', status: 'running', remote_addr: '103.40.14.14:51543' }] }) }));
+  const runner = createFrpcRunner({ root, portOf: () => 49906, ensure: async () => ({ ok: true, path: '/x' }), spawnImpl: () => child, fetchImpl: admin });
   runner.saveConfig(CONFIG);
   await runner.start();
   const addr = await runner.discoverRemoteAddress(2000);
@@ -452,8 +671,10 @@ test('discoverRemoteAddress 从管理接口读出服务端分配的公网地址'
 
 /** 喂一份假的管理接口回报，返回 runner 最终认下的公网地址。 */
 async function addressFrom(payload, create = createFrpcRunner) {
-  const runner = create({ root: tempDir(), portOf: () => 49906, ensure: async () => ({ ok: true, path: '/x' }), spawnImpl: () => fakeChild(),
-    fetchImpl: async () => ({ ok: true, json: async () => payload }) });
+  const admin = adminFetch(async () => ({ ok: true, json: async () => payload }));
+  const runner = create({ root: tempDir(), portOf: () => 49906, ensure: async () => ({ ok: true, path: '/x' }),
+    spawnImpl: () => fakeChild(),
+    fetchImpl: admin });
   runner.saveConfig(CONFIG);
   await runner.start();
   const addr = await runner.discoverRemoteAddress(2000);
@@ -502,6 +723,132 @@ function retryClock() {
     },
   };
 }
+
+/** 宿主异常退出留下的运行记录：和 runner 自己落盘的小文件同一个位置、同一份格式。 */
+function writeInstanceRecord(root, pid, adminPort = 17401) {
+  fs.writeFileSync(path.join(root, 'frpc.instance.json'), JSON.stringify({ pid, adminPort, startedAt: Date.now() }));
+}
+
+/**
+ * 反馈 5794/5795 ①：管理口被上一份 frpc 占着，落盘的 pid 还活着 —— 先结束它再启动，
+ * 不把旧进程认领成自己的，也不因为「端口被占」落重试。
+ */
+async function takeoverLiveContract(create = createFrpcRunner) {
+  const root = tempDir();
+  const clock = retryClock();
+  const spawns = [];
+  const kills = [];
+  const logs = [];
+  let occupied = true;
+  writeInstanceRecord(root, 9911);
+  const runner = create({ root, portOf: () => 18787, ...clock,
+    log: (...args) => logs.push(args.join(' ')),
+    ensure: async () => ({ ok: true, path: '/fake/frpc' }),
+    killImpl: (pid, signal) => { kills.push([pid, signal]); if (signal === 'SIGTERM') occupied = false; },
+    fetchImpl: async () => {
+      if (occupied) return { ok: true, json: async () => ({}) };
+      throw new Error('connect ECONNREFUSED 127.0.0.1');
+    },
+    spawnImpl: () => { const child = fakeChild(); spawns.push(child); return child; },
+  });
+  runner.saveConfig(CONFIG);
+  const st = await runner.start();
+  try {
+    assert.equal(spawns.length, 1, '接管旧实例后照常起一份新进程');
+    assert.ok(kills.some(([pid, signal]) => pid === 9911 && signal === 'SIGTERM'), '先 SIGTERM 结束落盘的那个 pid');
+    assert.equal(kills.filter(([, signal]) => signal !== 0).length, 1, '端口已释放，不该再补 SIGKILL');
+    assert.equal(st.running, true);
+    assert.equal(st.error, '');
+    assert.equal(clock.timers.size, 0, '接管不是失败，不落重试定时器');
+    assert.ok(logs.some((line) => /接管旧实例/.test(line)), '日志要写清先结束旧实例');
+    const record = JSON.parse(fs.readFileSync(path.join(root, 'frpc.instance.json'), 'utf8'));
+    assert.equal(record.pid, 4242, '启动成功后落盘的是新进程');
+    assert.equal(record.adminPort, 17401);
+  } finally { await runner.clear(); }
+  assert.equal(fs.existsSync(path.join(root, 'frpc.instance.json')), false, '主动停止删掉落盘记录');
+}
+
+/**
+ * ②：管理口被占着，但没有可结束的进程记录（或 pid 已经不在了）—— 不 spawn、不进重试，
+ * error 要给出能照做的动作，下一次点启动还能再走一遍这个判断。
+ */
+async function takeoverBlockedContract(create = createFrpcRunner) {
+  for (const withRecord of [false, true]) {
+    const root = tempDir();
+    if (withRecord) writeInstanceRecord(root, 9912);
+    const clock = retryClock();
+    const spawns = [];
+    const kills = [];
+    const runner = create({ root, portOf: () => 18787, ...clock, log: () => {},
+      ensure: async () => ({ ok: true, path: '/fake/frpc' }),
+      killImpl: (pid, signal) => {
+        kills.push([pid, signal]);
+        if (signal === 0) throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+      },
+      fetchImpl: async () => ({ ok: true, json: async () => ({}) }),
+      spawnImpl: () => { spawns.push(1); return fakeChild(); },
+    });
+    runner.saveConfig(CONFIG);
+    const st = await runner.start();
+    try {
+      assert.equal(spawns.length, 0, `${withRecord ? 'pid 已不在' : '没有 pid 记录'}：不能硬起新进程`);
+      assert.equal(st.running, false);
+      assert.match(st.error, /管理端口 17401/, '要说清是哪个端口被占着');
+      assert.match(st.error, /任务管理器|活动监视器/, '要给出到哪结束那个进程');
+      assert.match(st.error, /重启/, '要给出重启电脑这条兜底');
+      assert.equal(clock.timers.size, 0, '不能落进无限退避重试');
+      assert.equal(kills.filter(([, signal]) => signal !== 0).length, 0, '没有可结束的进程时不能乱杀');
+    } finally { await runner.clear(); }
+  }
+}
+
+/** ③：管理口空着时行为与原来完全一致 —— 照常 spawn，不 kill，只多一份可清理的运行记录。 */
+async function freeAdminPortContract(create = createFrpcRunner) {
+  const root = tempDir();
+  const clock = retryClock();
+  const spawns = [];
+  let kills = 0;
+  const runner = create({ root, portOf: () => 18787, ...clock, log: () => {},
+    ensure: async () => ({ ok: true, path: '/fake/frpc' }),
+    killImpl: () => { kills += 1; },
+    fetchImpl: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1'); },
+    spawnImpl: () => { const child = fakeChild(); spawns.push(child); return child; },
+  });
+  runner.saveConfig(CONFIG);
+  const st = await runner.start();
+  assert.equal(spawns.length, 1);
+  assert.equal(kills, 0);
+  assert.equal(st.running, true);
+  assert.equal(st.error, '');
+  assert.equal(clock.timers.size, 0);
+  const record = JSON.parse(fs.readFileSync(path.join(root, 'frpc.instance.json'), 'utf8'));
+  assert.equal(record.pid, 4242);
+  spawns[0].emit('close', 1, null);
+  assert.equal(fs.existsSync(path.join(root, 'frpc.instance.json')), false, '进程退出删掉落盘记录');
+  await runner.clear();
+}
+
+test('反馈 5794/5795：管理口上有 pid 还活着的旧实例，start 先结束它再启动，不落重试', async () => {
+  await takeoverLiveContract();
+});
+
+test('反馈 5794/5795：管理口被占又没有可结束的 pid 记录，不启动、给人话提示、不进重试', async () => {
+  await takeoverBlockedContract();
+});
+
+test('反馈 5794/5795：管理口空着时照旧启动，只多一份可清理的运行记录', async () => {
+  await freeAdminPortContract();
+});
+
+test('变异：去掉启动前接管旧实例，占用管理口的用例必须红', async () => {
+  const broken = runnerFactory((source) => {
+    const needle = 'if (!(await takeOverStaleInstance(runAdminPort))) return;';
+    assert.ok(source.includes(needle), '变异点必须命中当前实现');
+    return source.replace(needle, ';');
+  });
+  await assert.rejects(takeoverLiveContract(broken), (err) => err instanceof assert.AssertionError);
+  await assert.rejects(takeoverBlockedContract(broken), (err) => err instanceof assert.AssertionError);
+});
 
 test('异常退出按退避重试、封顶后仍继续，主动停用取消待重试且清错误', async () => {
   const clock = retryClock();
@@ -599,8 +946,9 @@ for (const [kind, config] of [
 ]) {
   test(`${kind} 已有管理端口9000用于真实发现，不覆盖用户配置`, async () => {
     const urls = [];
+    const admin = adminFetch(async (url) => { urls.push(url); return { ok: true, json: async () => ({ tcp: [{ remote_addr: 'example.com:6000' }] }) }; });
     const runner = createFrpcRunner({ root: tempDir(), portOf: () => 18787, ensure: async () => ({ ok: true, path: '/fake/frpc' }),
-      spawnImpl: () => fakeChild(), fetchImpl: async (url) => { urls.push(url); return { ok: true, json: async () => ({ tcp: [{ remote_addr: 'example.com:6000' }] }) }; },
+      spawnImpl: () => fakeChild(), fetchImpl: admin,
     });
     const file = runner.saveConfig(config);
     await runner.start();
@@ -615,10 +963,11 @@ test('每代异常重启重新发现动态地址并同步，停止后迟到的�
   const clock = retryClock();
   const children = [], published = [], responses = [];
   let address = 'example.com:6000';
+  const admin = adminFetch(() => new Promise((resolve) => responses.push(() => resolve({ ok: true, json: async () => ({ tcp: [{ remote_addr: address }] }) }))));
   const runner = createFrpcRunner({ root: tempDir(), portOf: () => 18787, ...clock,
     ensure: async () => ({ ok: true, path: '/fake/frpc' }),
     spawnImpl: () => { const child = fakeChild(); children.push(child); return child; },
-    fetchImpl: async () => new Promise((resolve) => responses.push(() => resolve({ ok: true, json: async () => ({ tcp: [{ remote_addr: address }] }) }))),
+    fetchImpl: admin,
     onRemoteAddress: async (value, isCurrent) => { if (isCurrent()) published.push(value); },
   });
   runner.saveConfig(CONFIG);
@@ -639,11 +988,12 @@ test('每代异常重启重新发现动态地址并同步，停止后迟到的�
 
 test('frpc 退出与主动停止都撤回写过的公网地址，不只清内存', async () => {
   const children = [], published = [], gone = [], responses = [];
+  const admin = adminFetch(() => new Promise((resolve) => responses.push(() => resolve({ ok: true, json: async () => ({ tcp: [{ remote_addr: 'example.com:6000' }] }) }))));
   const runner = createFrpcRunner({
     root: tempDir(), portOf: () => 18787,
     ensure: async () => ({ ok: true, path: '/fake/frpc' }),
     spawnImpl: () => { const child = fakeChild(); children.push(child); return child; },
-    fetchImpl: async () => new Promise((resolve) => responses.push(() => resolve({ ok: true, json: async () => ({ tcp: [{ remote_addr: 'example.com:6000' }] }) }))),
+    fetchImpl: admin,
     onRemoteAddress: (value, isCurrent) => { if (isCurrent()) published.push(value); },
     onAddressGone: (address) => gone.push(address),
   });
@@ -671,16 +1021,17 @@ async function lateLinkContract(create = createFrpcRunner) {
   const clock = retryClock();
   const published = [];
   let calls = 0;
+  const admin = adminFetch(async () => {
+    calls += 1;
+    // 第一次（启动时那次发现）管理接口还没就绪，之后才报出分配地址。
+    if (calls === 1) return { ok: false, json: async () => ({}) };
+    return { ok: true, json: async () => ({ tcp: [{ remote_addr: 'example.com:6000' }] }) };
+  });
   const runner = create({
     root: tempDir(), portOf: () => 18787, ...clock,
     ensure: async () => ({ ok: true, path: '/fake/frpc' }),
     spawnImpl: () => fakeChild(),
-    fetchImpl: async () => {
-      calls += 1;
-      // 第一次（启动时那次发现）管理接口还没就绪，之后才报出分配地址。
-      if (calls === 1) return { ok: false, json: async () => ({}) };
-      return { ok: true, json: async () => ({ tcp: [{ remote_addr: 'example.com:6000' }] }) };
-    },
+    fetchImpl: admin,
     onRemoteAddress: async (value, isCurrent) => { if (isCurrent()) published.push(value); },
   });
   runner.saveConfig(CONFIG);
@@ -711,11 +1062,12 @@ test('变异：撤掉慢速补发现，晚连通断言必须红', async () => {
 test('慢速补发现随进程退出与主动停止撤掉，不在旧代空转', async () => {
   const clock = retryClock();
   const children = [];
+  const admin = adminFetch(async () => ({ ok: false, json: async () => ({}) }));
   const runner = createFrpcRunner({
     root: tempDir(), portOf: () => 18787, ...clock,
     ensure: async () => ({ ok: true, path: '/fake/frpc' }),
     spawnImpl: () => { const child = fakeChild(); children.push(child); return child; },
-    fetchImpl: async () => ({ ok: false, json: async () => ({}) }),
+    fetchImpl: admin,
     onRemoteAddress: () => {},
   });
   runner.saveConfig(CONFIG);
@@ -731,15 +1083,16 @@ test('就地重载后补挂监听：这一次发现落空也排一拍慢速补�
   const clock = retryClock();
   const published = [];
   let calls = 0;
+  const admin = adminFetch(async () => {
+    calls += 1;
+    if (calls === 1) return { ok: false, json: async () => ({}) };
+    return { ok: true, json: async () => ({ tcp: [{ remote_addr: 'example.com:7000' }] }) };
+  });
   const runner = createFrpcRunner({
     root: tempDir(), portOf: () => 18787, ...clock,
     ensure: async () => ({ ok: true, path: '/fake/frpc' }),
     spawnImpl: () => fakeChild(),
-    fetchImpl: async () => {
-      calls += 1;
-      if (calls === 1) return { ok: false, json: async () => ({}) };
-      return { ok: true, json: async () => ({ tcp: [{ remote_addr: 'example.com:7000' }] }) };
-    },
+    fetchImpl: admin,
   });
   runner.saveConfig(CONFIG);
   await runner.start();

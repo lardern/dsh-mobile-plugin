@@ -1,5 +1,7 @@
+// 本次改动：反馈 5752:17351 —— 清桶改两阶段（先删对象并清未完成分片、再删空桶），守卫钉住分片清理参数与带真原因的失败文案。
 // 2026-12-18：导入镜像的临时 OSS 桶在建桶成功时就要落盘，上传断线后重试要能按记录清掉，
 // 不能等 ImportImage 成功才记——否则旧桶和残留分片留在用户账号里没人知道。
+// 本次改动：反馈 7123:21417 —— 建桶落盘改为只合入本步字段，钉住落盘顺序与步骤级地域。
 'use strict';
 
 const test = require('node:test');
@@ -7,6 +9,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const http = require('node:http');
+const { IMAGE_SOURCES } = require('../lib/agent/setup-image.js');
 
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-setup-image-bucket-'));
 const BIN = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-setup-image-bucket-bin-'));
@@ -19,14 +23,38 @@ const SETUP_FILE = path.join(HOME, 'mobile-setup-state.json');
 const DEPLOY_FILE = path.join(HOME, 'mobile-deploy-state.json');
 const STEP_IDS = ['precheck', 'image', 'instance', 'network', 'frps', 'writeback'];
 
-// rm 成功 / 失败两种假体，其余命令只记录不执行，避免测试碰真的阿里云。
-function writeFakeCli({ rmFails = false } = {}) {
+/** 下载走 IPv4 优先传输，测试把镜像源临时指到本机只回 503 的服务，既断真网也让下载必然失败。 */
+async function withFetch(_stub, run) {
+  const original = IMAGE_SOURCES.slice();
+  const server = http.createServer((_req, res) => { res.writeHead(503); res.end('not available'); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  IMAGE_SOURCES.length = 0;
+  IMAGE_SOURCES.push(`http://127.0.0.1:${server.address().port}/alpine.qcow2`);
+  try { return await run(); } finally {
+    IMAGE_SOURCES.length = 0;
+    IMAGE_SOURCES.push(...original);
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+// rm 假体：ok 全成功；objects 清对象/分片就失败；bucket 只在删桶那一步报 BucketNotEmpty。
+// 其余命令只记录不执行，避免测试碰真的阿里云。
+function writeFakeCli({ rm = 'ok' } = {}) {
+  const bodies = {
+    ok: '  exit 0',
+    objects: "  printf 'Forbidden.RAM: denied\\n' >&2\n  exit 1",
+    bucket: [
+      '  case "$*" in',
+      "    *-b*) printf 'BucketNotEmpty: The bucket you tried to delete is not empty\\n' >&2; exit 1 ;;",
+      '    *) exit 0 ;;',
+      '  esac',
+    ].join('\n'),
+  };
   const cli = [
     '#!/bin/sh',
     `printf '%s\\n' "$*" >> "${CALLS}"`,
     'if [ "$1" = "oss" ] && [ "$2" = "rm" ]; then',
-    rmFails ? "  printf 'Forbidden.RAM: denied\\n' >&2" : '  exit 0',
-    '  exit 1',
+    bodies[rm],
     'fi',
     "printf '{}\\n'",
     '',
@@ -80,19 +108,26 @@ test('上次上传断线留下的桶：重跑镜像步骤先按记录的地域�
   seedDeploy();
   const deploy = await import('../lib/agent/setup-deploy.js');
 
-  await deploy.runNext();
+  await withFetch(async () => tinyHtml(), () => deploy.runNext());
 
   assert.match(calls(), /oss rm .*dsh-mobile-old/, '重跑要按记录删掉旧临时桶');
   assert.match(calls(), /oss rm .*--region cn-chengdu/, '删桶要用建桶时记的地域，不能拿当前地域');
+  const lines = calls().split('\n').filter((line) => /oss rm .*dsh-mobile-old/.test(line));
+  assert.equal(lines.length, 2, '两阶段：先删对象和分片，再删桶');
+  assert.match(lines[0], / -a( |$)/, '第一阶段要带 --all-type 清掉未完成分片');
+  assert.match(lines[0], / -r( |$)/, '第一阶段递归删对象');
+  assert.doesNotMatch(lines[0], / -b( |$)/, '第一阶段不删桶，桶里还没清空');
+  assert.match(lines[1], / -b( |$)/, '第二阶段单独删空桶');
   assert.doesNotMatch(calls(), /oss mb /, '旧桶清掉之前不许再建新桶');
-  assert.match(calls(), /^curl /m, '清完旧桶才继续下载镜像');
+  assert.equal(deploy.state().status, 'error', '清完旧桶后才开始下载镜像（假体下载必然失败）');
+  assert.match(deploy.state().error, /系统镜像/, '失败点落在镜像下载');
   const setup = readSetup();
   assert.equal(setup.imageBucket, undefined, '桶删掉后记录也要清');
   assert.equal(setup.imageBucketRegion, undefined);
 });
 
 test('旧桶清不掉就停下并保留记录，不新建桶也不继续下载', async () => {
-  writeFakeCli({ rmFails: true });
+  writeFakeCli({ rm: 'objects' });
   fs.rmSync(CALLS, { force: true });
   seedSetup();
   seedDeploy();
@@ -103,11 +138,30 @@ test('旧桶清不掉就停下并保留记录，不新建桶也不继续下载',
 
   assert.equal(next.status, 'error');
   assert.match(next.notice, /临时 OSS 桶没清掉/);
+  assert.match(next.notice, /未完成分片/, '失败要说清卡在清分片这一步');
+  assert.match(next.notice, /Forbidden\.RAM/, 'CLI 的真实原因要带给用户');
   assert.doesNotMatch(calls(), /oss mb /, '清不掉旧桶时不能再建一个');
   assert.doesNotMatch(calls(), /^curl /m, '清桶失败应停在下载之前');
   const setup = readSetup();
   assert.equal(setup.imageBucket, 'dsh-mobile-old', '记录要留着让下一次重试接着清');
   assert.equal(setup.imageBucketRegion, 'cn-chengdu');
+});
+
+test('删空桶仍报 BucketNotEmpty：区分子片已清过并带上桶里的残留原因', async () => {
+  writeFakeCli({ rm: 'bucket' });
+  fs.rmSync(CALLS, { force: true });
+  seedSetup();
+  seedDeploy();
+  const deploy = await import('../lib/agent/setup-deploy.js');
+
+  await deploy.runNext();
+  const next = deploy.state();
+
+  assert.equal(next.status, 'error');
+  assert.match(next.notice, /临时 OSS 桶没清掉/);
+  assert.match(next.notice, /未完成分片都已清过/, '要说明分片不是原因，别再指回重试分片');
+  assert.match(next.notice, /BucketNotEmpty/, '桶非空的真实原因要带给用户');
+  assert.equal(readSetup().imageBucket, 'dsh-mobile-old');
 });
 
 test('镜像还在导入时不动它正在读的临时桶', async () => {
@@ -117,7 +171,7 @@ test('镜像还在导入时不动它正在读的临时桶', async () => {
   seedDeploy();
   const deploy = await import('../lib/agent/setup-deploy.js');
 
-  await deploy.runNext();
+  await withFetch(async () => tinyHtml(), () => deploy.runNext());
 
   assert.doesNotMatch(calls(), /oss rm /, '导入中的镜像还要读桶，不能提前删');
   const setup = readSetup();
@@ -141,9 +195,9 @@ test('reset 只清部署状态，临时桶记录留给下一次镜像步骤清',
 test('建桶成功立刻落桶名与地域，且在上传命令之前', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'agent', 'setup-deploy.js'), 'utf8');
   const mb = source.indexOf("ossArgs('mb'");
-  const record = source.indexOf('current.imageBucket = bucket', mb);
-  const regionAt = source.indexOf('current.imageBucketRegion = region()', record);
-  const write = source.indexOf('writeSetup(current)', regionAt);
+  const record = source.indexOf('patchSetup({ imageBucket: bucket', mb);
+  const regionAt = source.indexOf('imageBucketRegion: stepRegion', record);
+  const write = source.indexOf('})', regionAt);
   const cp = source.indexOf("ossArgs('cp'", mb);
   assert.ok(mb >= 0, '镜像步骤要先建临时桶');
   assert.ok(record > mb, '建桶成功后立刻落桶名');

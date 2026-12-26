@@ -1,3 +1,6 @@
+// 本次改动：回环探测补「没答 / 答了但不是本机」分档回归与变异。
+// 2026-12-20：frpc runner 启动前多一次管理口探活，假 fetch 按 probe 标记区分，发现断言保持原样。
+// 2026-12-18：失败重启出口移到 spawnBinary，变异点改为命中 close 里的那处调用。
 // 2026-12-18：补换代蓝绿回归——旧代卸载不得摘掉新代的 FRP 地址监听，否则一键搭建写的 `frpUrl` 会丢。
 // 2026-12-09 修正：下载调用换行后，1ms 变异改掐声明处的 idleMs，别再匹配已不存在的参数片段。
 // 2026-11-26 需求变更：公用中转面板与内置清单已退役，相关 mock 和探测守卫撤掉，自建中转检测保留。
@@ -265,7 +268,10 @@ async function recoveryAddressContract(mutate = (source) => source, mutateBindin
     setTimeoutImpl: (fn) => { timers.set(++id, fn); return id; }, clearTimeoutImpl: (key) => timers.delete(key),
     ensure: async () => ({ ok: true, path: '/fake/frpc' }),
     spawnImpl: () => { const events = {}; const child = { pid: children.length + 1, kill() {}, on(event, fn) { events[event] = fn; }, close() { events.close(1, null); } }; children.push(child); return child; },
-    fetchImpl: async () => new Promise((resolve) => pending.push((address) => resolve({ ok: true, json: async () => ({ tcp: [{ remote_addr: address }] }) }))),
+    fetchImpl: async (url, init) => {
+      if (init && init.probe) throw new Error('connect ECONNREFUSED 127.0.0.1');
+      return new Promise((resolve) => pending.push((address) => resolve({ ok: true, json: async () => ({ tcp: [{ remote_addr: address }] }) })));
+    },
   });
   const impl = fs.readFileSync(path.join(ROOT, 'lib/impl.js'), 'utf8');
   const binding = mutateBinding(impl.slice(impl.indexOf("  mount('frpc 公网地址'"), impl.indexOf('  if (!(frpHost && frpHost.runner))')));
@@ -321,7 +327,10 @@ async function reloadListenerContract(mutate = (source) => source, mutateBinding
     setTimeoutImpl: (fn) => { timers.set(++id, fn); return id; }, clearTimeoutImpl: (key) => timers.delete(key),
     ensure: async () => ({ ok: true, path: '/fake/frpc' }),
     spawnImpl: () => { const child = { pid: children.length + 1, kill() {}, on() {} }; children.push(child); return child; },
-    fetchImpl: async () => new Promise((resolve) => pending.push((address) => resolve({ ok: true, json: async () => ({ tcp: [{ remote_addr: address }] }) }))),
+    fetchImpl: async (url, init) => {
+      if (init && init.probe) throw new Error('connect ECONNREFUSED 127.0.0.1');
+      return new Promise((resolve) => pending.push((address) => resolve({ ok: true, json: async () => ({ tcp: [{ remote_addr: address }] }) })));
+    },
   });
   const impl = fs.readFileSync(path.join(ROOT, 'lib/impl.js'), 'utf8');
   const binding = mutateBinding(impl.slice(impl.indexOf("  mount('frpc 公网地址'"), impl.indexOf('  if (!(frpHost && frpHost.runner))')));
@@ -364,7 +373,11 @@ async function managementPortContract(mutate = (source) => source) {
   const urls = [];
   const runner = createFrpcRunner({ portOf: () => 18787, root: fs.mkdtempSync(path.join(os.tmpdir(), 'frpc-port-t14-')),
     ensure: async () => ({ ok: true, path: '/fake/frpc' }), spawnImpl: () => ({ pid: 1, kill() {} }),
-    fetchImpl: async (url) => { urls.push(url); return { ok: true, json: async () => ({ tcp: [{ remote_addr: 'example.com:9001' }] }) }; },
+    fetchImpl: async (url, init) => {
+      if (init && init.probe) throw new Error('connect ECONNREFUSED 127.0.0.1');
+      urls.push(url);
+      return { ok: true, json: async () => ({ tcp: [{ remote_addr: 'example.com:9001' }] }) };
+    },
   });
   runner.saveConfig('webServer.port = 9000\nserverAddr = "example.com"\n[[proxies]]\nlocalPort = 22');
   try {
@@ -417,7 +430,10 @@ async function restartContract(mutate = (source) => source) {
 }
 test('变异：移除失败重启会被实际 spawn 次数与定时器识别', async () => {
   await restartContract();
-  await assert.rejects(restartContract((source) => source.replace('          scheduleRestart();', '')), assert.AssertionError);
+  await assert.rejects(restartContract((source) => source.replace(
+    '      if (alternateBinary) log(error);\n      scheduleRestart();',
+    '      if (alternateBinary) log(error);',
+  )), assert.AssertionError);
 });
 
 async function provisionContract(mode, mutate = (source) => source) {
@@ -520,6 +536,36 @@ async function frpSuccessContract(mutate = (source) => source) {
 test('PLUG-30 后续：FRP 导入成功要关窗并刷新状态，不能静默', runtimeOptions, () => frpSuccessContract());
 test('变异：成功静默（不关窗不刷新）会被可见反馈守卫拒绝', runtimeOptions, async () => {
   await assert.rejects(frpSuccessContract((source) => source.replace('closeFrpDialog()\n      onProviderChanged?.()', '')), assert.AssertionError);
+});
+
+async function probeTierContract(mutate = (source) => source) {
+  let reply = { ok: true, ms: null };
+  const props = frpProps({ open: true });
+  const env = component('components/RelayConfigDialog.tsx', 'RelayConfigDialog', {
+    '../lib/api.ts': frpApi({ probeDirect: async () => reply }),
+  }, {}, mutate);
+  let tree = env.render(props); env.flush(); await settle(); tree = env.render(props); env.flush(); await settle(); tree = env.render(props);
+  const input = nodes(tree, 'Input').find((item) => item.props?.inputProps?.id === 'relay-manual-lan');
+  assert.ok(input, '直连那栏要有输入框');
+  input.props.onChange({ target: { value: 'http://example.com:18787' } });
+  tree = env.render(props);
+  const field = nodes(tree, 'Field').find((item) => JSON.stringify(item).includes('relay-manual-lan'));
+  button(field, 'panel.relay.detect').props.onClick(); await settle(); tree = env.render(props);
+  assert.match(JSON.stringify(tree), /panel\.address\.detectLoopFail/, '没回包归「没答」');
+  reply = { ok: true, ms: 12, service: 'some-other-service' };
+  tree = env.render(props);
+  const sameField = nodes(tree, 'Field').find((item) => JSON.stringify(item).includes('relay-manual-lan'));
+  button(sameField, 'panel.relay.detect').props.onClick(); await settle(); tree = env.render(props);
+  const shown = JSON.stringify(tree);
+  assert.match(shown, /panel\.address\.detectLoopOther/, '答了但不是本机要单独一档');
+  assert.doesNotMatch(shown, /panel\.address\.detectLoopFail/, '不能再共用「没答」那一句');
+}
+test('回环探测失败分档：没答与答了但不是本机显示不同结论', runtimeOptions, () => probeTierContract());
+test('变异：两种失败共用一句会被分档守卫拒绝', runtimeOptions, async () => {
+  await assert.rejects(probeTierContract((source) => source.replace(
+    "      if (!hit || typeof hit.ms !== 'number') { setter({ state: 'fail' }); return }\n      setter({ state: hit.service === 'dsh-mobile-plugin' && hit.instanceId && hit.instanceId === status.instanceId ? 'ok' : 'other' })",
+    "      if (hit && typeof hit.ms === 'number' && hit.service === 'dsh-mobile-plugin') {\n        setter({ state: hit.instanceId && hit.instanceId === status.instanceId ? 'ok' : 'other' })\n      } else {\n        setter({ state: 'fail' })\n      }",
+  )), assert.AssertionError);
 });
 
 async function frpRaceContract(mutate = (source) => source) {
