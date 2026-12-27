@@ -250,3 +250,55 @@ test('手机设备流重新连接后从黄点会话恢复可回答的审批', as
   assert.deepEqual(await proxy.respond({ rpcId: frame.rpcId, result: { value: { outcome: 'allowed-once' } } }), { accepted: true });
   await stream.return();
 });
+
+test('未订阅实时流时，手机列表和 monitor 也返回同一张可回答的工作台卡片', async () => {
+  const { buildSessionsResponse } = require('../lib/mobile/sessions.js');
+  const { buildMonitorState } = require('../lib/mobile/monitor.js');
+  const projects = projectsFixture();
+  const session = projects.projects[0].sessions[0];
+  session.attention = true;
+  const open = openFixture();
+  open.perms = [{ sid: 's1', rid: 'confirm1', tool: 'Bash', title: '对话标题',
+    pvView: { reason: '是否允许查看目录？' }, input: { command: 'pwd' } }];
+  const answers = [];
+  const client = fakeClient({
+    async call(name, body) {
+      if (name === 'projects') return projects;
+      if (name === 'open') return open;
+      if (name === 'perm') answers.push(body);
+      return { ok: true };
+    },
+  });
+  const ctx = { apiProxy: createWorkbenchApiProxy({ client, outbox: fakeOutbox() }) };
+  const list = await buildSessionsResponse(ctx, 'test', undefined, false, false, null, { skipPreviews: true });
+  const card = list.body.items[0].pendingCard;
+  assert.deepEqual(card, { type: 'approval/requested', sessionId: 's1', rpcId: 'confirm1', approvalId: 'confirm1',
+    toolName: 'Bash', reason: '是否允许查看目录？', command: 'pwd' });
+  const monitor = await buildMonitorState(ctx, 'test');
+  assert.deepEqual(monitor.items[0].pendingCard, card);
+  await ctx.apiProxy.respond({ rpcId: card.rpcId, result: { value: { outcome: 'denied' } } });
+  assert.deepEqual(answers, [{ rid: 'confirm1', decision: 'deny' }]);
+  session.attention = false;
+  open.perms = [];
+  await buildSessionsResponse(ctx, 'test', undefined, true, false, null, { skipPreviews: true });
+  assert.equal((await buildMonitorState(ctx, 'test')).items[0].pendingCard, null);
+});
+
+test('镜像摘要随实时审批立即出卡和清卡，不依赖下一次列表刷新', async () => {
+  let emit;
+  const client = fakeClient({ async runEvents(onEvent) { emit = onEvent; } });
+  const proxy = createWorkbenchApiProxy({ client, outbox: fakeOutbox() });
+  const stream = proxy.events.mux({ payload: {} }, new AbortController().signal);
+  await stream.next();
+  await stream.next();
+  emit({ type: 'perm', req: { sid: 's1', rid: 'p1', tool: 'Bash' } });
+  const card = (await stream.next()).value.payload;
+  assert.equal(card.type, 'approval/requested');
+  assert.deepEqual((await stream.next()).value.payload.summary.pendingCard, card);
+  emit({ type: 'perm-done', rid: 'p1' });
+  assert.equal((await stream.next()).value.payload.type, 'approval/resolved');
+  const cleared = (await stream.next()).value.payload.summary;
+  assert.equal(cleared.pendingCard, null);
+  assert.equal(cleared.pendingInteraction, null);
+  await stream.return();
+});
