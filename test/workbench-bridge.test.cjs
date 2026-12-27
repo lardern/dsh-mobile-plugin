@@ -190,3 +190,63 @@ test('仅工作台显式离线时关闭自动中转', () => {
   assert.equal(offlineTransport({ CWB_AI_HUB: '1' }), false);
   assert.equal(offlineTransport({ CWB_AI_HUB: '1', CWB_AI_HUB_OFFLINE: '1' }), true);
 });
+
+test('确认理由优先使用工作台的提示，不使用对话标题', () => {
+  const { approvalFrame } = require('../lib/mobile/workbench/interactions.js');
+  const req = { title: '对话标题', tool: 'Bash', input: { command: 'pwd', description: '查看目录' },
+    pvView: { title: '运行命令', reason: '是否允许查看目录？' } };
+  assert.equal(approvalFrame(req).reason, '是否允许查看目录？');
+  assert.equal(approvalFrame(req).command, 'pwd');
+  req.pvView.reason = ' ';
+  assert.equal(approvalFrame(req).reason, '查看目录');
+  delete req.input.description;
+  assert.equal(approvalFrame(req).reason, '运行命令');
+});
+
+test('会话重连时即使历史未变化也补发审批，实时重复帧和其他会话不串入', async () => {
+  let emit;
+  const open = openFixture();
+  const client = fakeClient({
+    async runEvents(onEvent) { emit = onEvent; },
+    async call(name) { return name === 'open' ? open : {}; },
+  });
+  const proxy = createWorkbenchApiProxy({ client, outbox: fakeOutbox() });
+  const ac = new AbortController();
+  const stream = proxy.events.mux({ payload: { sessionId: 's1' } }, ac.signal);
+  for (let i = 0; i < 7; i++) await stream.next();
+  const req = { sid: 's1', rid: 'a', tool: 'Bash' };
+  open.perms = [req];
+  emit({ type: 'workbench/reconnect' });
+  assert.equal((await stream.next()).value.payload.approvalId, 'a');
+  emit({ type: 'perm', req });
+  emit({ type: 'perm', req: { ...req, sid: 's2', rid: 'b' } });
+  open.perms = [];
+  emit({ type: 'workbench/reconnect' });
+  const resolved = (await stream.next()).value.payload;
+  assert.equal(resolved.type, 'approval/resolved');
+  assert.equal(resolved.approvalId, 'a');
+  await stream.return();
+});
+
+test('手机设备流重新连接后从黄点会话恢复可回答的审批', async () => {
+  const projects = projectsFixture();
+  projects.projects[0].sessions[0].attention = true;
+  const req = { sid: 's1', rid: 'a', tool: 'Bash' };
+  const client = fakeClient({
+    async call(name, body) {
+      if (name === 'projects') return projects;
+      if (name === 'open') return { perms: [req] };
+      assert.deepEqual(body, { rid: 'a', decision: 'allow' });
+      return { ok: true };
+    },
+  });
+  const proxy = createWorkbenchApiProxy({ client, outbox: fakeOutbox() });
+  const stream = proxy.events.mux({ payload: {} }, new AbortController().signal);
+  await stream.next();
+  await stream.next();
+  const frame = (await stream.next()).value;
+  assert.equal(frame.payload.type, 'approval/requested');
+  assert.equal(frame.rpcId, 'a');
+  assert.deepEqual(await proxy.respond({ rpcId: frame.rpcId, result: { value: { outcome: 'allowed-once' } } }), { accepted: true });
+  await stream.return();
+});
