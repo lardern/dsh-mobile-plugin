@@ -22,7 +22,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { Readable } = require('node:stream');
 
-const { createApiProxy } = require('../lib/mobile/host-bridge.js');
+const { createApiProxy, createApiProxyService } = require('../lib/mobile/host-bridge.js');
 const {
   DirectoryBrowseError,
   WIRE_CODES,
@@ -66,6 +66,33 @@ const cleanup = (root) => fs.rmSync(root, { recursive: true, force: true });
 // ---------------------------------------------------------------------------
 // 路由
 // ---------------------------------------------------------------------------
+
+test('工作台模式保留目录选择器：默认浏览和新建走宿主，native 时用本地实现', async (t) => {
+  const previous = process.env.CWB_AI_HUB;
+  process.env.CWB_AI_HUB = '1';
+  t.after(() => {
+    if (previous === undefined) delete process.env.CWB_AI_HUB;
+    else process.env.CWB_AI_HUB = previous;
+  });
+  const root = makeRoot();
+  t.after(() => cleanup(root));
+  const request = { payload: { path: root, name: '工作区' } };
+  const ctx = makeCtx(BROWSE);
+  const api = createApiProxyService(ctx, () => null);
+  assert.ok(api.workbenchBridge);
+  assert.equal((await api.host.listDirectory({ payload: {} })).result.ok, true);
+  assert.equal((await api.host.createDirectory(request)).result.ok, true);
+  assert.deepEqual(ctx.calls, [
+    { namespace: 'directoryPicker', method: 'list', args: {} },
+    { namespace: 'directoryPicker', method: 'createDirectory', args: request.payload },
+  ]);
+
+  const local = createApiProxyService(makeCtx(NATIVE), () => null);
+  const created = await local.host.createDirectory(request);
+  assert.equal(created.result.value.path, path.join(root, '工作区'));
+  const listing = await local.host.listDirectory({ payload: { path: root } });
+  assert.deepEqual(listing.result.value.entries.map(entry => entry.name), ['工作区']);
+});
 
 test('宿主服务 browse：host.listDirectory 整条走网关，不碰本地实现', async () => {
   const ctx = makeCtx(BROWSE);
