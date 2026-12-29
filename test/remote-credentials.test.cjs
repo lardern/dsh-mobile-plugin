@@ -31,3 +31,16 @@ test('电脑网页能力独立落盘，权限调整会收回它，手机签发�
   assert.equal(credentials.find(desktop.credential, 'A'), null);
   assert.ok(credentials.find(phone.credential, 'A'));
 });
+
+test('工作台授权随绑定落盘，不提升已有 DSH 或手机凭据', () => {
+  const extra = { deviceKey: 'w'.repeat(43), keyId: '1'.repeat(16), permissions: [], remoteWeb: true };
+  const dsh = credentials.issue('C', { deviceId: 'dsh' }, '', undefined, extra);
+  const desk = credentials.issue('C', { deviceId: 'desk' }, '', undefined, {
+    ...extra, keyId: '2'.repeat(16), remoteWorkbench: true,
+  });
+  const phone = credentials.issue('C', { deviceId: 'phone' }, '', undefined, { remoteWorkbench: true });
+  credentials.resetForTest();
+  assert.equal(credentials.find(desk.credential, 'C').remoteWorkbench, true);
+  assert.equal(credentials.find(dsh.credential, 'C').remoteWorkbench, undefined);
+  assert.equal(credentials.find(phone.credential, 'C').remoteWorkbench, undefined);
+});

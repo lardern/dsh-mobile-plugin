@@ -272,7 +272,11 @@ function issue(instanceId, device, hostToken, ttlMs = DEFAULT_TTL_MS, extra = {}
   // **只在真给了数组时才写这一格**：不写 = 全权，这是老记录与现网设备的兼容命门，
   // 绝不能在这里补一个默认数组把「没设置」变成「设置成某个子集」。
   if (Array.isArray(extra?.permissions)) record.permissions = extra.permissions.slice();
-  if (extra?.remoteWeb === true && deviceKey && keyId) { record.remoteWeb = true; record.kind = 'computer'; }
+  if (extra?.remoteWeb === true && deviceKey && keyId) {
+    record.remoteWeb = true;
+    record.kind = 'computer';
+    if (extra.remoteWorkbench === true) record.remoteWorkbench = true;
+  }
   prune(now);
   records.push(record);
   rebuildIndex();
